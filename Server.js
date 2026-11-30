@@ -15,14 +15,15 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Ordini Immediati + Giro di Boa avviato: Solo Watchlist, No BTC/ETH, Fibo + MA + Incrocio MA + Bollinger + SAR + RSI + Volumi (10€).";
+let lastLog = "Bot Affinato avviato: Solo Watchlist, No BTC/ETH, Semaforo BTC + Giro di Boa Reattivo (10€).";
 let activeWatchlist = [];
+let btcGuardStatus = "Verifica BTC...";
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
 let lastBuyTimestamp = 0;
 
-// Escludiamo esplicitamente BTC (XBT) ed ETH (XETH) oltre a EUR e stablecoin
+// Escludiamo esplicitamente BTC (XBT) ed ETH (XETH) oltre a EUR e stablecoin (mai acquistati né gestiti)
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
     'ETH', 'XETH',
@@ -41,22 +42,22 @@ const customWatchlistSymbols = [
 const ORDER_SIZE_EUR = 10;
 const FIXED_TP_GROSS_PCT = 1.70;
 
-// Trailing stop allineato agli ordini immediati (sopra commissioni A/R)
-const TRAILING_ARM_GROSS_PCT = 1.20;
-const TRAILING_FLOOR_GROSS_PCT = 0.90;
-const TRAILING_PULLBACK_PCT = 0.30;
+// Trailing stop allineato agli ordini immediati (sopra commissioni A/R ~0.80%)
+const TRAILING_ARM_GROSS_PCT = 1.15;
+const TRAILING_FLOOR_GROSS_PCT = 0.88;
+const TRAILING_PULLBACK_PCT = 0.22;
 
-// Incasso anticipato quando un picco (sotto +1.70%) inizia a girare, ma è già in utile reale
-const EARLY_REVERSAL_MIN_GROSS_PCT = 1.00;
-const EARLY_REVERSAL_PEAK_MIN_PCT = 1.10;
-const EARLY_REVERSAL_PULLBACK_PCT = 0.25;
+// Giro di Boa affinato: appena fa lo spunto sopra soglia commissioni e inizia a tornare indietro, incassa subito
+const EARLY_REVERSAL_MIN_GROSS_PCT = 0.90;
+const EARLY_REVERSAL_PEAK_MIN_PCT = 1.00;
+const EARLY_REVERSAL_PULLBACK_PCT = 0.16;
 
 // Stop loss / fast cut di invalidazione
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
 
 // Order Book: controllo spread, profondità e muro in vendita (ask) vicino
-const MAX_ALLOWED_SPREAD_PCT = 0.50;
-const MIN_BOOK_DEPTH_EUR = 150;
+const MAX_ALLOWED_SPREAD_PCT = 0.55;
+const MIN_BOOK_DEPTH_EUR = 130;
 const ASK_WALL_MIN_EUR = 1200;
 const ASK_WALL_MAX_DIST_PCT = 0.95;
 
@@ -65,18 +66,19 @@ const MIN_TRACKED_POSITION_EUR = 1.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.002;
 
 // Selezione & ritmo ingressi
-const MIN_ENTRY_SCORE = 6.0;
-const BUY_COOLDOWN_MS = 4 * 60 * 1000;
-const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
+const MIN_ENTRY_SCORE = 5.8;
+const BUY_COOLDOWN_MS = 3 * 60 * 1000;
+const SYMBOL_STOP_COOLDOWN_MS = 20 * 60 * 1000;
 
 app.get('/', (req, res) => {
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Watchlist Immediato</title></head>
+            <head><title>Cryptobot39 - Watchlist Affinato</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Ordini Immediati + Giro di Boa) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Ordini Immediati + Giro di Boa + Radar BTC) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
-                <p><b>Esecuzione:</b> Immediata (Market) | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Giro di Boa >=:</b> +${EARLY_REVERSAL_MIN_GROSS_PCT}% | <b>Trailing Floor:</b> +${TRAILING_FLOOR_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <p><b>Radar BTC (solo filtro):</b> ${btcGuardStatus}</p>
+                <p><b>Esecuzione:</b> Immediata (Market) | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Giro di Boa:</b> picco >= +${EARLY_REVERSAL_PEAK_MIN_PCT}% (incasso >= +${EARLY_REVERSAL_MIN_GROSS_PCT}%) | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
                 <p><b>Posizioni Attive (>= €${MIN_TRACKED_POSITION_EUR}):</b> ${Object.keys(activePositions).length > 0 ? Object.keys(activePositions).join(', ') : 'Nessuna'}</p>
                 <p><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
             </body>
@@ -311,6 +313,68 @@ function interpretVolume(lastCandle, prevCandle, avgVol) {
     return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false };
 }
 
+// ================= RADAR BITCOIN (SOLO SEMAFORO, MAI ACQUISTATO) =================
+
+async function checkBitcoinPulse() {
+    const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
+    if (!btcSymbol) {
+        return { allowNewEntries: true, btcTurningDown: false, summary: "BTC_ND" };
+    }
+
+    try {
+        const [btc5m, btc15m] = await Promise.all([
+            exchange.fetchOHLCV(btcSymbol, '5m', undefined, 30),
+            exchange.fetchOHLCV(btcSymbol, '15m', undefined, 30)
+        ]);
+
+        if (!btc5m || btc5m.length < 22 || !btc15m || btc15m.length < 22) {
+            return { allowNewEntries: true, btcTurningDown: false, summary: "BTC_DATI_BREVE" };
+        }
+
+        const closes5m = btc5m.map(c => c[4]);
+        const closes15m = btc15m.map(c => c[4]);
+
+        const price = closes5m[closes5m.length - 1];
+        const price15mAgo = closes5m[closes5m.length - 4] || price;
+        const price30mAgo = closes5m[closes5m.length - 7] || price;
+
+        const chg15mPct = price15mAgo > 0 ? ((price - price15mAgo) / price15mAgo) * 100 : 0;
+        const chg30mPct = price30mAgo > 0 ? ((price - price30mAgo) / price30mAgo) * 100 : 0;
+
+        const ema9_5m = calculateEMA(closes5m, 9);
+        const ema21_5m = calculateEMA(closes5m, 21);
+        const ema9_15m = calculateEMA(closes15m, 9);
+        const sar5m = calculateParabolicSAR(btc5m, 0.02, 0.2);
+
+        const last5m = btc5m[btc5m.length - 1];
+        const prev5m = btc5m[btc5m.length - 2];
+        const twoRed5m = last5m[4] < last5m[1] && prev5m[4] < prev5m[1];
+
+        // Rileva quando BTC sta girando al ribasso
+        const sharpDrop = chg15mPct <= -0.35 || chg30mPct <= -0.55;
+        const bearishStructure =
+            ema9_5m && ema21_5m &&
+            price < ema9_5m && ema9_5m < ema21_5m &&
+            (chg15mPct <= -0.20 || twoRed5m || (sar5m && !sar5m.isLong));
+        const weak15m = ema9_15m && price < ema9_15m && chg30mPct <= -0.30;
+
+        const btcTurningDown = Boolean(sharpDrop || bearishStructure || weak15m);
+        const summary = btcTurningDown
+            ? `STOP INGRESSI: BTC in calo (15m ${chg15mPct.toFixed(2)}%, 30m ${chg30mPct.toFixed(2)}%)`
+            : `OK: BTC stabile/positivo (15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
+
+        return {
+            allowNewEntries: !btcTurningDown,
+            btcTurningDown,
+            chg15mPct,
+            chg30mPct,
+            summary
+        };
+    } catch (e) {
+        return { allowNewEntries: true, btcTurningDown: false, summary: `BTC_ERR(${e.message})` };
+    }
+}
+
 // ================= VALUTAZIONE SETUP TECNICO =================
 
 function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
@@ -439,20 +503,36 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
     };
 }
 
-// ================= RILEVAMENTO GIRO DI BOA DOPO UN PICCO =================
+// ================= GIRO DI BOA AFFINATO (INCASSO APPENA LO SPUNTO RIENTRA) =================
 
-function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, bookInfo) {
-    if (profitPercentage < EARLY_REVERSAL_MIN_GROSS_PCT || peakProfitPct < EARLY_REVERSAL_PEAK_MIN_PCT) {
+function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, bookInfo, btcPulse) {
+    // Se BTC sta girando al ribasso e siamo già almeno a +0.85% (sopra commissioni), difendiamo subito il picco
+    const effectiveMinProfit = (btcPulse && btcPulse.btcTurningDown) ? 0.85 : EARLY_REVERSAL_MIN_GROSS_PCT;
+    const effectiveMinPeak = (btcPulse && btcPulse.btcTurningDown) ? 0.92 : EARLY_REVERSAL_PEAK_MIN_PCT;
+    const effectivePullback = (btcPulse && btcPulse.btcTurningDown) ? 0.12 : EARLY_REVERSAL_PULLBACK_PCT;
+
+    if (profitPercentage < effectiveMinProfit || peakProfitPct < effectiveMinPeak) {
         return { shouldExit: false, reason: "" };
     }
 
     const pullbackFromPeak = peakProfitPct - profitPercentage;
-    if (pullbackFromPeak < EARLY_REVERSAL_PULLBACK_PCT) {
+    if (pullbackFromPeak < effectivePullback) {
         return { shouldExit: false, reason: "" };
     }
 
     let reversalSignals = 0;
-    const reasons = [`picco +${peakProfitPct.toFixed(2)}% -> calo ${pullbackFromPeak.toFixed(2)}%`];
+    const reasons = [`picco +${peakProfitPct.toFixed(2)}% -> rientro ${pullbackFromPeak.toFixed(2)}%`];
+
+    // Se ha fatto uno spunto netto (>= +1.15%) e torna indietro di almeno 0.22%, chiude anche senza aspettare altre candele
+    if (peakProfitPct >= 1.15 && pullbackFromPeak >= 0.22) {
+        reversalSignals += 2.0;
+        reasons.push("rientro rapido post-spunto");
+    }
+
+    if (btcPulse && btcPulse.btcTurningDown) {
+        reversalSignals += 1.5;
+        reasons.push("BTC in inversione");
+    }
 
     if (ohlcv5m && ohlcv5m.length >= 6) {
         const closes5m = ohlcv5m.map(c => c[4]);
@@ -461,30 +541,38 @@ function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakP
 
         const lastRed = last5m[4] < last5m[1];
         const prevRed = prev5m[4] < prev5m[1];
+        const upperWick = last5m[2] - Math.max(last5m[1], last5m[4]);
+        const body = Math.abs(last5m[4] - last5m[1]);
+
         if (lastRed && prevRed) {
-            reversalSignals += 2;
+            reversalSignals += 2.0;
             reasons.push("2 candele rosse 5m");
-        } else if (lastRed && currentPrice < prev5m[4]) {
-            reversalSignals += 1;
-            reasons.push("candela rossa sotto min prec");
+        } else if (lastRed || currentPrice < prev5m[4]) {
+            reversalSignals += 1.25;
+            reasons.push("candela 5m in ripiegamento");
+        }
+
+        if (upperWick > body * 1.4 && upperWick > 0) {
+            reversalSignals += 1.0;
+            reasons.push("ombra superiore di rifiuto");
         }
 
         const ema9_5m = calculateEMA(closes5m, 9);
         if (ema9_5m && currentPrice < ema9_5m) {
-            reversalSignals += 1;
+            reversalSignals += 1.0;
             reasons.push("sotto EMA9 5m");
         }
 
         const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
         if (sar5m && !sar5m.isLong) {
             reversalSignals += 1.5;
-            reasons.push("SAR5m sopra il prezzo");
+            reasons.push("SAR5m sopra");
         }
 
         const rsi5m = calculateRSI(closes5m, 14);
-        if (rsi5m > 72) {
-            reversalSignals += 1;
-            reasons.push(`RSI5m ipercomprato ${rsi5m.toFixed(0)}`);
+        if (rsi5m > 70) {
+            reversalSignals += 1.0;
+            reasons.push(`RSI5m tirato ${rsi5m.toFixed(0)}`);
         }
     }
 
@@ -493,7 +581,7 @@ function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakP
         reasons.push(`muro ask €${bookInfo.nearAskWallEur.toFixed(0)} a +${bookInfo.nearAskWallDistPct.toFixed(2)}%`);
     }
 
-    if (reversalSignals >= 2.0) {
+    if (reversalSignals >= 1.5) {
         return { shouldExit: true, reason: reasons.join(" + ") };
     }
     return { shouldExit: false, reason: "" };
@@ -583,9 +671,12 @@ async function runBotLoop() {
                     return !isExcludedAsset(base) && exchange.markets[sym] && exchange.markets[sym].active;
                 });
 
+                const btcPulse = await checkBitcoinPulse();
+                btcGuardStatus = btcPulse.summary;
+
                 const balance = await exchange.fetchBalance();
                 const eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
-                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie`);
+                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} | Radar BTC: ${btcPulse.summary}`);
 
                 const totalBalances = balance.total || {};
 
@@ -674,7 +765,8 @@ async function runBotLoop() {
                             currentPrice,
                             profitPercentage,
                             peakProfitPct,
-                            sellBook.ok ? sellBook : null
+                            sellBook.ok ? sellBook : null,
+                            btcPulse
                         );
 
                         const isTpHit = profitPercentage >= FIXED_TP_GROSS_PCT;
@@ -717,10 +809,17 @@ async function runBotLoop() {
                     }
                 }
 
+                // Se BTC sta girando al ribasso, blocchiamo nuovi acquisti sulle altcoin
+                if (!btcPulse.allowNewEntries) {
+                    console.log(`[Semaforo BTC] Nuovi acquisti sospesi finché BTC non si stabilizza (${btcPulse.summary}).`);
+                    await new Promise(resolve => setTimeout(resolve, 15000));
+                    continue;
+                }
+
                 if (Date.now() - lastBuyTimestamp < BUY_COOLDOWN_MS) {
                     const waitMin = Math.ceil((BUY_COOLDOWN_MS - (Date.now() - lastBuyTimestamp)) / 60000);
                     console.log(`[Cooldown] Attesa ${waitMin}m prima del prossimo ingresso da €${ORDER_SIZE_EUR}.`);
-                    await new Promise(resolve => setTimeout(resolve, 20000));
+                    await new Promise(resolve => setTimeout(resolve, 15000));
                     continue;
                 }
 
@@ -782,7 +881,7 @@ async function runBotLoop() {
                                 lastBuyTimestamp = Date.now();
                                 console.log(`[BUY MARKET OK] Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} @ €${execPrice} | ${setup.reason}`);
                                 lastLog = `Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} (Market)`;
-                                await new Promise(resolve => setTimeout(resolve, 5000));
+                                await new Promise(resolve => setTimeout(resolve, 4000));
                                 break;
                             } catch (orderErr) {
                                 console.log(`[ERRORE ORDINE KRAKEN su ${symbol}]:`, orderErr.message);
@@ -797,12 +896,12 @@ async function runBotLoop() {
             console.log("Errore nel ciclo principale:", err.message);
         }
 
-        await new Promise(resolve => setTimeout(resolve, 20000));
+        await new Promise(resolve => setTimeout(resolve, 15000));
     }
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Watchlist Immediato + Giro di Boa in ascolto sulla porta ${PORT}`);
+    console.log(`Server Watchlist Affinato + Radar BTC in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
