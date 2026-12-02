@@ -38,11 +38,11 @@ const customWatchlistSymbols = [
     'UNI/EUR', 'ENA/EUR'
 ];
 
-// Parametri Operativi (apertura senza limite di tempo fino a TP, protezione +1%, spunto falso o Stop Loss)
+// Parametri Operativi (nessun limite di tempo: resta aperta fino a TP, protezione +1%, spunto falso o Stop Loss)
 const ORDER_SIZE_EUR = 10;
 const FIXED_TP_GROSS_PCT = 1.25;
 
-// Protezione esplicita appena tocca >= +1.0% (evita di ridare indietro il +1% e chiudere in pari/rosso)
+// Protezione esplicita appena tocca >= +1.0%
 const PLUS_ONE_ARM_PCT = 1.00;
 const PLUS_ONE_FLOOR_PCT = 0.35;
 const PLUS_ONE_PULLBACK_NORMAL_PCT = 0.50;
@@ -60,7 +60,7 @@ const EARLY_REVERSAL_PULLBACK_PCT = 0.10;
 
 // Rilevamento spunto falso (chiusura immediata senza attendere il TP)
 const FALSE_BREAKOUT_PEAK_MIN_PCT = 0.85;
-const FALSE_BREAKOUT_MAX_RETRACE_RATIO = 0.60; // es. picco +1.03%, se rientra di >= 0.618% (sotto +0.41%) è spunto falso
+const FALSE_BREAKOUT_MAX_RETRACE_RATIO = 0.60;
 
 // Stop loss / fast cut di invalidazione
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
@@ -81,7 +81,12 @@ const BUY_COOLDOWN_MS = 90 * 1000;
 const SYMBOL_STOP_COOLDOWN_MS = 15 * 60 * 1000;
 
 app.get('/health', (req, res) => {
-    res.status(200).json({ ok: true, botRunning, btcGuardStatus, positions: Object.keys(activePositions).length });
+    res.status(200).json({
+        ok: true,
+        botRunning,
+        btcGuardStatus,
+        positions: Object.keys(activePositions).length
+    });
 });
 
 app.get('/', (req, res) => {
@@ -411,292 +416,4 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcPulse) {
     const prevClose5m = closes5m[closes5m.length - 2];
 
     const fib5m = evaluateFibonacciZone(ohlcv5m, currentPrice);
-    const fib15m = evaluateFibonacciZone(ohlcv15m, currentPrice);
-    if (!fib5m.ok && !fib15m.ok) {
-        return { valid: false, score: -1, reason: "Fibonacci rotto su 5m e 15m", breakoutLevel: null };
-    }
-
-    const ema9_5m = calculateEMA(closes5m, 9);
-    const ema21_5m = calculateEMA(closes5m, 21);
-    const sma50_15m = calculateSMA(closes15m, 50) || calculateSMA(closes15m, 20);
-    const maCross5m = evaluateMovingAverageCross(closes5m);
-    const maCross15m = evaluateMovingAverageCross(closes15m);
-
-    const bb5m = calculateBollingerBands(closes5m, 20, 2);
-    const bb15m = calculateBollingerBands(closes15m, 20, 2);
-
-    const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
-    const sar15m = calculateParabolicSAR(ohlcv15m, 0.02, 0.2);
-
-    const rsi5m = calculateRSI(closes5m, 14);
-    const rsi15m = calculateRSI(closes15m, 14);
-
-    const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
-    const volCtx = interpretVolume(ohlcv5m[ohlcv5m.length - 1], ohlcv5m[ohlcv5m.length - 2], avgVol5m);
-    if (volCtx.toxic) {
-        return { valid: false, score: -2, reason: volCtx.label, breakoutLevel: null };
-    }
-
-    const sup5m = Math.min(...lows5m.slice(-16, -1));
-    const sup15m = Math.min(...lows15m.slice(-16, -1));
-    const sup30m = Math.min(...lows30m.slice(-16, -1));
-    const res30m = Math.max(...highs30m.slice(-12));
-    const roomToResPct = currentPrice > 0 ? ((res30m - currentPrice) / currentPrice) * 100 : 0;
-
-    let score = 0;
-    const reasons = [];
-
-    if (btcPulse && btcPulse.btcRising) {
-        score += 1.0;
-        reasons.push("BTC in salita");
-    }
-
-    score += fib5m.score + (fib15m.score * 0.6);
-    reasons.push(fib5m.zone);
-
-    if (maCross5m.crossBullish || maCross15m.crossBullish) {
-        score += 2.0;
-        reasons.push(maCross5m.crossBullish ? maCross5m.label : maCross15m.label);
-    } else if (maCross5m.aboveAfterCross || (ema9_5m && ema21_5m && currentPrice >= ema9_5m && ema9_5m >= ema21_5m * 0.997)) {
-        score += 1.25;
-        reasons.push("EMA9>21");
-    }
-    if (sma50_15m && currentPrice >= sma50_15m * 0.995) {
-        score += 0.75;
-        reasons.push("Sopra MA15m");
-    }
-
-    if (bb5m && currentPrice <= bb5m.middle && currentPrice >= bb5m.lower * 0.995) {
-        score += 1.25;
-        reasons.push("BB 5m rimbalzo");
-    } else if (bb5m && currentPrice > bb5m.middle && currentPrice < bb5m.upper * 1.003) {
-        score += 0.85;
-        reasons.push("BB 5m spinta");
-    }
-    if (bb15m && currentPrice >= bb15m.lower * 0.995 && currentPrice <= bb15m.upper * 1.003) {
-        score += 0.5;
-        reasons.push("BB 15m OK");
-    }
-
-    if (sar5m && sar5m.isLong) {
-        score += sar5m.flippedNow ? 1.5 : 1.0;
-        reasons.push(sar5m.flippedNow ? "SAR5m GIRATO LONG" : "SAR5m sotto");
-    } else if (sar5m && !sar5m.isLong) {
-        score -= 0.75;
-        reasons.push("SAR5m sopra");
-    }
-    if (sar15m && sar15m.isLong) {
-        score += 0.75;
-        reasons.push("SAR15m sotto");
-    }
-
-    if (rsi5m >= 25 && rsi5m <= 68) {
-        score += 1.25;
-        reasons.push(`RSI5m ${rsi5m.toFixed(0)}`);
-    } else if (rsi5m > 74 || rsi15m > 76) {
-        score -= 1.75;
-        reasons.push(`RSI tirato ${rsi5m.toFixed(0)}`);
-    }
-
-    score += volCtx.scoreDelta;
-    reasons.push(volCtx.label);
-
-    const nearSupport =
-        (sup5m > 0 && ((currentPrice - sup5m) / sup5m) * 100 <= 1.2) ||
-        (sup15m > 0 && ((currentPrice - sup15m) / sup15m) * 100 <= 1.5) ||
-        (sup30m > 0 && ((currentPrice - sup30m) / sup30m) * 100 <= 1.8);
-
-    if (nearSupport) {
-        score += 1.0;
-        reasons.push("Su supporto");
-    }
-    if (roomToResPct < 0.8) {
-        score -= 0.75;
-        reasons.push(`Res vicina +${roomToResPct.toFixed(1)}%`);
-    }
-
-    const recentHigh5m = Math.max(...ohlcv5m.slice(-8, -1).map(c => c[2]));
-    const breakoutLevel = currentPrice >= recentHigh5m ? recentHigh5m : (ema9_5m || null);
-
-    const valid = currentPrice >= prevClose5m * 0.996 && score >= MIN_ENTRY_SCORE;
-    return {
-        valid,
-        score,
-        reason: reasons.join(" + "),
-        breakoutLevel
-    };
-}
-
-// ================= SPUNTO FALSO (CHIUSURA IMMEDIATA SENZA ATTENDERE IL TP) =================
-
-function detectFalseBreakout(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, pos, btcPulse) {
-    if (!ohlcv5m || ohlcv5m.length < 8) {
-        return { isFalse: false, reason: "" };
-    }
-
-    const closes5m = ohlcv5m.map(c => c[4]);
-    const vols5m = ohlcv5m.map(c => c[5]);
-    const last5m = ohlcv5m[ohlcv5m.length - 1];
-    const prev5m = ohlcv5m[ohlcv5m.length - 2];
-
-    const ema9_5m = calculateEMA(closes5m, 9);
-    const rsi5m = calculateRSI(closes5m, 14);
-    const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
-    const volRatio = avgVol5m > 0 ? (last5m[5] || 0) / avgVol5m : 1;
-
-    // 1. Aveva fatto un picco (es. >= +0.85%, come +1.03%) ma ha riassorbito gran parte del movimento
-    if (peakProfitPct >= FALSE_BREAKOUT_PEAK_MIN_PCT) {
-        const retraceFromPeak = peakProfitPct - profitPercentage;
-        if (retraceFromPeak >= peakProfitPct * FALSE_BREAKOUT_MAX_RETRACE_RATIO) {
-            return {
-                isFalse: true,
-                reason: `riassorbimento picco +${peakProfitPct.toFixed(2)}% -> ${profitPercentage.toFixed(2)}%`
-            };
-        }
-    }
-
-    // 2. Rientro sotto livello di breakout/spunto iniziale con debolezza
-    if (pos && pos.breakoutLevel && currentPrice < pos.breakoutLevel * 0.997 && profitPercentage <= 0.15) {
-        return {
-            isFalse: true,
-            reason: `rientro sotto livello spunto (${pos.breakoutLevel.toFixed(4)})`
-        };
-    }
-
-    // 3. Perdita EMA9 5m dopo uno spunto senza tenuta
-    if (peakProfitPct >= 0.55 && ema9_5m && currentPrice < ema9_5m && profitPercentage < 0.20) {
-        return {
-            isFalse: true,
-            reason: `perso EMA9 5m dopo spunto +${peakProfitPct.toFixed(2)}%`
-        };
-    }
-
-    // 4. Spunto fiacco per volumi calanti e momentum debole
-    if (peakProfitPct >= 0.60 && volRatio < 0.75 && rsi5m < 48 && profitPercentage < 0.25) {
-        return {
-            isFalse: true,
-            reason: `volume fiacco (${volRatio.toFixed(2)}x) e RSI ${rsi5m.toFixed(0)} dopo spunto`
-        };
-    }
-
-    // 5. BTC in STOP INGRESSI e spunto non confermato
-    if (btcPulse && btcPulse.btcTurningDown && peakProfitPct >= 0.70 && profitPercentage < 0.10) {
-        const twoRed = last5m[4] < last5m[1] && prev5m[4] < prev5m[1];
-        if (twoRed || (ema9_5m && currentPrice < ema9_5m)) {
-            return {
-                isFalse: true,
-                reason: `BTC in STOP INGRESSI e spunto +${peakProfitPct.toFixed(2)}% smentito`
-            };
-        }
-    }
-
-    return { isFalse: false, reason: "" };
-}
-
-// ================= CHIUSURA RAPIDA SU PROFITTO LORDO =================
-
-function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, bookInfo, btcPulse) {
-    const effectiveMinProfit = (btcPulse && btcPulse.btcTurningDown) ? 0.82 : EARLY_REVERSAL_MIN_GROSS_PCT;
-    const effectiveMinPeak = (btcPulse && btcPulse.btcTurningDown) ? 0.88 : EARLY_REVERSAL_PEAK_MIN_PCT;
-    const effectivePullback = (btcPulse && btcPulse.btcTurningDown) ? 0.08 : EARLY_REVERSAL_PULLBACK_PCT;
-
-    if (profitPercentage < effectiveMinProfit || peakProfitPct < effectiveMinPeak) {
-        return { shouldExit: false, reason: "" };
-    }
-
-    const pullbackFromPeak = peakProfitPct - profitPercentage;
-    if (pullbackFromPeak < effectivePullback) {
-        return { shouldExit: false, reason: "" };
-    }
-
-    let reversalSignals = 0;
-    const reasons = [`profitto +${profitPercentage.toFixed(2)}% (picco +${peakProfitPct.toFixed(2)}%, rientro ${pullbackFromPeak.toFixed(2)}%)`];
-
-    if (pullbackFromPeak >= effectivePullback) {
-        reversalSignals += 1.5;
-        reasons.push("incasso rapido su ripiegamento");
-    }
-
-    if (btcPulse && btcPulse.btcTurningDown) {
-        reversalSignals += 1.5;
-        reasons.push("BTC in inversione");
-    }
-
-    if (ohlcv5m && ohlcv5m.length >= 6) {
-        const closes5m = ohlcv5m.map(c => c[4]);
-        const last5m = ohlcv5m[ohlcv5m.length - 1];
-        const prev5m = ohlcv5m[ohlcv5m.length - 2];
-
-        const lastRed = last5m[4] < last5m[1];
-        const prevRed = prev5m[4] < prev5m[1];
-        const upperWick = last5m[2] - Math.max(last5m[1], last5m[4]);
-        const body = Math.abs(last5m[4] - last5m[1]);
-
-        if (lastRed && prevRed) {
-            reversalSignals += 2.0;
-            reasons.push("2 candele rosse 5m");
-        } else if (lastRed || currentPrice < prev5m[4]) {
-            reversalSignals += 1.25;
-            reasons.push("candela 5m in ripiegamento");
-        }
-
-        if (upperWick > body * 1.2 && upperWick > 0) {
-            reversalSignals += 1.0;
-            reasons.push("ombra superiore");
-        }
-
-        const ema9_5m = calculateEMA(closes5m, 9);
-        if (ema9_5m && currentPrice < ema9_5m) {
-            reversalSignals += 1.0;
-            reasons.push("sotto EMA9 5m");
-        }
-
-        const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
-        if (sar5m && !sar5m.isLong) {
-            reversalSignals += 1.5;
-            reasons.push("SAR5m sopra");
-        }
-
-        const rsi5m = calculateRSI(closes5m, 14);
-        if (rsi5m > 68) {
-            reversalSignals += 1.0;
-            reasons.push(`RSI5m ${rsi5m.toFixed(0)}`);
-        }
-    }
-
-    if (bookInfo && bookInfo.nearAskWall) {
-        reversalSignals += 1.25;
-        reasons.push(`muro ask €${bookInfo.nearAskWallEur.toFixed(0)}`);
-    }
-
-    if (reversalSignals >= 1.5) {
-        return { shouldExit: true, reason: reasons.join(" + ") };
-    }
-    return { shouldExit: false, reason: "" };
-}
-
-// ================= ORDER BOOK =================
-
-async function evaluateOrderBookForExecution(symbol, side = 'buy') {
-    try {
-        const book = await exchange.fetchOrderBook(symbol, 15);
-        const bids = Array.isArray(book?.bids) ? book.bids : [];
-        const asks = Array.isArray(book?.asks) ? book.asks : [];
-
-        if (bids.length === 0 || asks.length === 0) {
-            return { ok: false, reason: "Book vuoto" };
-        }
-
-        const bestBid = bids[0][0];
-        const bestAsk = asks[0][0];
-        if (!bestBid || !bestAsk || bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid) {
-            return { ok: false, reason: "Prezzi bid/ask non validi" };
-        }
-
-        const midPrice = (bestBid + bestAsk) / 2;
-        const spreadPct = ((bestAsk - bestBid) / midPrice) * 100;
-        if (spreadPct > MAX_ALLOWED_SPREAD_PCT) {
-            return { ok: false, bestBid, bestAsk, spreadPct, reason: `Spread largo (${spreadPct.toFixed(2)}% > ${MAX_ALLOWED_SPREAD_PCT}%)` };
-        }
-
-        const levelsToCheck = side === 'buy' ? asks.slice(0, 10
+    const
