@@ -23,14 +23,12 @@ let activePositions = {};
 let stoppedSymbolsCooldown = {};
 let lastBuyTimestamp = 0;
 
-// Escludiamo esplicitamente BTC (XBT) ed ETH (XETH) oltre a EUR e stablecoin (mai acquistati né gestiti)
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
     'ETH', 'XETH',
     'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'ZUSD'
 ]);
 
-// Tua watchlist (senza BTC ed ETH; Cronos -> CRO; coppie non attive su Kraken vengono scartate in automatico)
 const customWatchlistSymbols = [
     'PEPE/EUR', 'SUI/EUR', 'SKI/EUR', 'SOL/EUR', 'HYPE/EUR',
     'AAVE/EUR', 'ALLO/EUR', 'WLD/EUR', 'NEAR/EUR', 'SEI/EUR',
@@ -38,44 +36,35 @@ const customWatchlistSymbols = [
     'UNI/EUR', 'ENA/EUR'
 ];
 
-// Parametri Operativi (nessun limite di tempo: resta aperta fino a TP, protezione +1%, spunto falso o Stop Loss)
 const ORDER_SIZE_EUR = 10;
 const FIXED_TP_GROSS_PCT = 1.25;
 
-// Protezione esplicita appena tocca >= +1.0%
 const PLUS_ONE_ARM_PCT = 1.00;
 const PLUS_ONE_FLOOR_PCT = 0.35;
 const PLUS_ONE_PULLBACK_NORMAL_PCT = 0.50;
 const PLUS_ONE_PULLBACK_BTC_STOP_PCT = 0.30;
 
-// Trailing stop reattivo sopra commissioni A/R (~0.80%)
 const TRAILING_ARM_GROSS_PCT = 0.95;
 const TRAILING_FLOOR_GROSS_PCT = 0.85;
 const TRAILING_PULLBACK_PCT = 0.12;
 
-// Chiusura rapida appena prende profitto lordo sopra commissioni e accenna a girare
 const EARLY_REVERSAL_MIN_GROSS_PCT = 0.85;
 const EARLY_REVERSAL_PEAK_MIN_PCT = 0.90;
 const EARLY_REVERSAL_PULLBACK_PCT = 0.10;
 
-// Rilevamento spunto falso (chiusura immediata senza attendere il TP)
 const FALSE_BREAKOUT_PEAK_MIN_PCT = 0.85;
 const FALSE_BREAKOUT_MAX_RETRACE_RATIO = 0.60;
 
-// Stop loss / fast cut di invalidazione
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
 
-// Order Book: controllo spread, profondità e muro in vendita (ask) vicino
 const MAX_ALLOWED_SPREAD_PCT = 0.75;
 const MIN_BOOK_DEPTH_EUR = 100;
 const ASK_WALL_MIN_EUR = 1500;
 const ASK_WALL_MAX_DIST_PCT = 0.85;
 
-// Filtro residui / briciole
 const MIN_TRACKED_POSITION_EUR = 1.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.002;
 
-// Selezione & ritmo ingressi (più movimenti quando BTC sale)
 const MIN_ENTRY_SCORE = 4.2;
 const BUY_COOLDOWN_MS = 90 * 1000;
 const SYMBOL_STOP_COOLDOWN_MS = 15 * 60 * 1000;
@@ -132,8 +121,6 @@ function isMeaningfulHolding(amount, priceEur) {
     }
     return amount >= 0.01;
 }
-
-// ================= INDICATORI TECNICI =================
 
 function calculateEMA(values, period) {
     if (!values || values.length < period) return null;
@@ -261,159 +248,4 @@ function evaluateMovingAverageCross(closes) {
         return { crossBullish: false, aboveAfterCross: false, label: "NO_CROSS" };
     }
 
-    const crossBullish = ema9Prev <= ema21Prev && ema9Cur > ema21Cur;
-    const aboveAfterCross = ema9Cur > ema21Cur && closes[closes.length - 1] >= ema9Cur * 0.998;
-
-    if (crossBullish) {
-        return { crossBullish: true, aboveAfterCross: true, label: "INCROCIO_EMA9>21" };
-    }
-    if (aboveAfterCross) {
-        return { crossBullish: false, aboveAfterCross: true, label: "SOPRA_INCROCIO_EMA" };
-    }
-    return { crossBullish: false, aboveAfterCross: false, label: "MA_NON_INCROCIATE" };
-}
-
-function evaluateFibonacciZone(ohlcv, currentPrice) {
-    if (!ohlcv || ohlcv.length < 12) {
-        return { ok: true, score: 0, zone: "FIB_ND", recentHigh: null };
-    }
-    const slice = ohlcv.slice(-24);
-    const swingLow = Math.min(...slice.map(c => c[3]));
-    const swingHigh = Math.max(...slice.map(c => c[2]));
-    const diff = swingHigh - swingLow;
-    if (!swingLow || !swingHigh || diff <= 0) {
-        return { ok: true, score: 0, zone: "FIB_PIATTO", recentHigh: swingHigh || null };
-    }
-
-    const fib0786 = swingHigh - diff * 0.786;
-
-    if (currentPrice < fib0786 * 0.995) {
-        return { ok: false, score: -1.0, zone: "FIB_ROTTO_0.786", recentHigh: swingHigh };
-    }
-    if (currentPrice >= swingHigh - diff * 0.382) {
-        return { ok: true, score: 1.0, zone: currentPrice >= swingHigh - diff * 0.236 ? "FIB_0.236" : "FIB_0.382", recentHigh: swingHigh };
-    }
-    if (currentPrice >= swingHigh - diff * 0.618) {
-        return { ok: true, score: 1.35, zone: currentPrice >= swingHigh - diff * 0.500 ? "FIB_0.50" : "FIB_0.618", recentHigh: swingHigh };
-    }
-    return { ok: true, score: 0.5, zone: "FIB_0.618-0.786", recentHigh: swingHigh };
-}
-
-function interpretVolume(lastCandle, prevCandle, avgVol) {
-    if (!lastCandle || !avgVol || avgVol <= 0) {
-        return { label: "VOL_ND", scoreDelta: 0, toxic: false, ratio: 1 };
-    }
-    const open = lastCandle[1];
-    const high = lastCandle[2];
-    const low = lastCandle[3];
-    const close = lastCandle[4];
-    const vol = lastCandle[5] || 0;
-    const ratio = vol / avgVol;
-
-    const isGreen = close >= open;
-    const range = Math.max(high - low, 1e-12);
-    const upperWickRatio = (high - Math.max(open, close)) / range;
-
-    if (!isGreen && ratio >= 1.35 && close < (prevCandle ? prevCandle[4] : open)) {
-        return { label: `SCARICO_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -1.2, toxic: true, ratio };
-    }
-    if (ratio >= 2.4 && upperWickRatio >= 0.5) {
-        return { label: `WICK_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -0.5, toxic: false, ratio };
-    }
-    if (isGreen && ratio >= 1.1) {
-        return { label: `SPINTA_VOL(${ratio.toFixed(1)}x)`, scoreDelta: 1.1, toxic: false, ratio };
-    }
-    if (ratio < 0.75 && isGreen) {
-        return { label: `BASSO_ORDINATO(${ratio.toFixed(1)}x)`, scoreDelta: 0.35, toxic: false, ratio };
-    }
-    return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.5 : -0.1, toxic: false, ratio };
-}
-
-// ================= RADAR BITCOIN (SOLO SEMAFORO/SPINTA, MAI ACQUISTATO) =================
-
-async function checkBitcoinPulse() {
-    const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
-    if (!btcSymbol) {
-        return { allowNewEntries: true, btcTurningDown: false, btcRising: false, summary: "BTC_ND" };
-    }
-
-    try {
-        const [btc5m, btc15m] = await Promise.all([
-            exchange.fetchOHLCV(btcSymbol, '5m', undefined, 30),
-            exchange.fetchOHLCV(btcSymbol, '15m', undefined, 30)
-        ]);
-
-        if (!btc5m || btc5m.length < 22 || !btc15m || btc15m.length < 22) {
-            return { allowNewEntries: true, btcTurningDown: false, btcRising: false, summary: "BTC_DATI_BREVE" };
-        }
-
-        const closes5m = btc5m.map(c => c[4]);
-        const closes15m = btc15m.map(c => c[4]);
-
-        const price = closes5m[closes5m.length - 1];
-        const price15mAgo = closes5m[closes5m.length - 4] || price;
-        const price30mAgo = closes5m[closes5m.length - 7] || price;
-
-        const chg15mPct = price15mAgo > 0 ? ((price - price15mAgo) / price15mAgo) * 100 : 0;
-        const chg30mPct = price30mAgo > 0 ? ((price - price30mAgo) / price30mAgo) * 100 : 0;
-
-        const ema9_5m = calculateEMA(closes5m, 9);
-        const ema21_5m = calculateEMA(closes5m, 21);
-        const ema9_15m = calculateEMA(closes15m, 9);
-        const sar5m = calculateParabolicSAR(btc5m, 0.02, 0.2);
-
-        const last5m = btc5m[btc5m.length - 1];
-        const prev5m = btc5m[btc5m.length - 2];
-        const twoRed5m = last5m[4] < last5m[1] && prev5m[4] < prev5m[1];
-
-        const sharpDrop = chg15mPct <= -0.45 || chg30mPct <= -0.65;
-        const bearishStructure =
-            ema9_5m && ema21_5m &&
-            price < ema9_5m && ema9_5m < ema21_5m &&
-            (chg15mPct <= -0.25 || (twoRed5m && sar5m && !sar5m.isLong));
-        const weak15m = ema9_15m && price < ema9_15m && chg30mPct <= -0.40;
-
-        const btcTurningDown = Boolean(sharpDrop || bearishStructure || weak15m);
-        const btcRising = Boolean(!btcTurningDown && (chg15mPct >= 0.12 || chg30mPct >= 0.20 || (ema9_5m && ema21_5m && price >= ema9_5m && ema9_5m >= ema21_5m)));
-
-        const summary = btcTurningDown
-            ? `STOP INGRESSI: BTC in calo (15m ${chg15mPct.toFixed(2)}%, 30m ${chg30mPct.toFixed(2)}%)`
-            : btcRising
-                ? `SPINTA LONG: BTC in salita (15m +${chg15mPct.toFixed(2)}%, 30m ${chg30mPct >= 0 ? '+' : ''}${chg30mPct.toFixed(2)}%)`
-                : `OK: BTC stabile (15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
-
-        return {
-            allowNewEntries: !btcTurningDown,
-            btcTurningDown,
-            btcRising,
-            chg15mPct,
-            chg30mPct,
-            summary
-        };
-    } catch (e) {
-        return { allowNewEntries: true, btcTurningDown: false, btcRising: false, summary: `BTC_ERR(${e.message})` };
-    }
-}
-
-// ================= VALUTAZIONE SETUP TECNICO =================
-
-function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcPulse) {
-    if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) {
-        return { valid: false, score: 0, reason: "Dati insufficienti", breakoutLevel: null };
-    }
-
-    const closes5m = ohlcv5m.map(c => c[4]);
-    const lows5m = ohlcv5m.map(c => c[3]);
-    const vols5m = ohlcv5m.map(c => c[5]);
-
-    const closes15m = ohlcv15m.map(c => c[4]);
-    const lows15m = ohlcv15m.map(c => c[3]);
-
-    const lows30m = ohlcv30m.map(c => c[3]);
-    const highs30m = ohlcv30m.map(c => c[2]);
-
-    const currentPrice = closes5m[closes5m.length - 1];
-    const prevClose5m = closes5m[closes5m.length - 2];
-
-    const fib5m = evaluateFibonacciZone(ohlcv5m, currentPrice);
-    const
+    const crossBullish
