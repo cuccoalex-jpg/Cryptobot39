@@ -15,9 +15,9 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Ordini Immediati + Giro di Boa + Termometro BTC avviato: Solo Watchlist, No BTC/ETH (10€).";
+let lastLog = "Bot Solo ENA/EUR (Indipendente da BTC + Limit/Market + Giro di Boa) avviato (10€).";
 let activeWatchlist = [];
-let btcThermometerLabel = "Termometro BTC: in lettura...";
+let btcThermometerLabel = "Termometro BTC: solo info (non blocca ENA/EUR)";
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
@@ -30,19 +30,16 @@ const excludedAssets = new Set([
     'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'ZUSD'
 ]);
 
-// Tua watchlist (senza BTC ed ETH; Cronos -> CRO; coppie non attive su Kraken vengono scartate in automatico)
+// Watchlist impostata su sola ENA/EUR
 const customWatchlistSymbols = [
-    'PEPE/EUR', 'SUI/EUR', 'SKI/EUR', 'SOL/EUR', 'HYPE/EUR',
-    'AAVE/EUR', 'ALLO/EUR', 'WLD/EUR', 'NEAR/EUR', 'SEI/EUR',
-    'LINK/EUR', 'GM/EUR', 'CRO/EUR', 'MNT/EUR', 'GRT/EUR',
-    'UNI/EUR', 'ENA/EUR'
+    'ENA/EUR'
 ];
 
 // Parametri Operativi (apertura illimitata fino a TP, giro di boa, trailing o Stop Loss / Fast Cut)
 const ORDER_SIZE_EUR = 10;
 const FIXED_TP_GROSS_PCT = 1.70;
 
-// Trailing stop allineato agli ordini immediati (sopra commissioni A/R)
+// Trailing stop allineato ai movimenti su ENA/EUR
 const TRAILING_ARM_GROSS_PCT = 1.20;
 const TRAILING_FLOOR_GROSS_PCT = 0.90;
 const TRAILING_PULLBACK_PCT = 0.30;
@@ -52,12 +49,14 @@ const EARLY_REVERSAL_MIN_GROSS_PCT = 1.00;
 const EARLY_REVERSAL_PEAK_MIN_PCT = 1.10;
 const EARLY_REVERSAL_PULLBACK_PCT = 0.25;
 
-// Termometro BTC (0 = gelo/ribasso forte, 50 = neutro, 100 = surriscaldato/spinta forte)
-const BTC_THERMOMETER_BLOCK_BELOW = 38;
-const BTC_THERMOMETER_HOT_ABOVE = 65;
-
 // Stop loss / fast cut di invalidazione
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
+
+// Modalità ordini intelligenti (Limit quando conviene, Market quando serve velocità o stop)
+const USE_SMART_LIMIT_ORDERS = true;
+const LIMIT_ENTRY_MAX_WAIT_MS = 45 * 1000;
+const LIMIT_EXIT_MAX_WAIT_MS = 25 * 1000;
+const LIMIT_SELL_BUMP_PCT = 0.08;
 
 // Order Book: controllo spread, profondità e muro in vendita (ask) vicino
 const MAX_ALLOWED_SPREAD_PCT = 0.50;
@@ -77,12 +76,12 @@ const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
 app.get('/', (req, res) => {
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Watchlist Immediato</title></head>
+            <head><title>Cryptobot39 - Solo ENA/EUR (No filtro BTC)</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Ordini Immediati + Giro di Boa + Termometro BTC) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Solo ENA/EUR Indipendente da BTC + Limit/Market) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
                 <p><b>${btcThermometerLabel}</b></p>
-                <p><b>Esecuzione:</b> Immediata (Market) | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Giro di Boa >=:</b> +${EARLY_REVERSAL_MIN_GROSS_PCT}% | <b>Trailing Floor:</b> +${TRAILING_FLOOR_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <p><b>Ordini:</b> Smart Limit + Market Fallback | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Giro di Boa >=:</b> +${EARLY_REVERSAL_MIN_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
                 <p><b>Posizioni Attive (>= €${MIN_TRACKED_POSITION_EUR}):</b> ${Object.keys(activePositions).length > 0 ? Object.keys(activePositions).join(', ') : 'Nessuna'}</p>
                 <p><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
             </body>
@@ -317,12 +316,12 @@ function interpretVolume(lastCandle, prevCandle, avgVol) {
     return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false };
 }
 
-// ================= TERMOMETRO BTC (0..100, SOLO RADAR, MAI ACQUISTATO) =================
+// ================= TERMOMETRO BTC (SOLO INFORMATIVO, NON BLOCCA ENA) =================
 
 async function checkBitcoinThermometer() {
     const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
     if (!btcSymbol) {
-        return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: "Termometro BTC: 50/100 (ND)" };
+        return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: "Termometro BTC: 50/100 (solo info)" };
     }
 
     try {
@@ -332,7 +331,7 @@ async function checkBitcoinThermometer() {
         ]);
 
         if (!btc5m || btc5m.length < 22 || !btc15m || btc15m.length < 22) {
-            return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: "Termometro BTC: 50/100 (dati brevi)" };
+            return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: "Termometro BTC: 50/100 (solo info)" };
         }
 
         const closes5m = btc5m.map(c => c[4]);
@@ -384,32 +383,25 @@ async function checkBitcoinThermometer() {
 
         temp = Math.max(0, Math.min(100, Math.round(temp)));
 
-        const coolingDown = temp < BTC_THERMOMETER_BLOCK_BELOW || chg15mPct <= -0.45;
-        const hotMomentum = !coolingDown && temp >= BTC_THERMOMETER_HOT_ABOVE;
-
-        let stateText = "TIEPIDO";
-        if (coolingDown) stateText = "FREDDO / IN CALO (STOP BUY)";
-        else if (hotMomentum) stateText = "CALDO / IN SPINTA";
-
-        const label = `Termometro BTC: ${temp}/100 (${stateText} | 15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
+        const label = `Termometro BTC: ${temp}/100 (solo info | 15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
 
         return {
             temp,
-            allowNewEntries: !coolingDown,
-            coolingDown,
-            hotMomentum,
+            allowNewEntries: true,
+            coolingDown: false,
+            hotMomentum: false,
             chg15mPct,
             chg30mPct,
             label
         };
     } catch (e) {
-        return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: `Termometro BTC: 50/100 (${e.message})` };
+        return { temp: 50, allowNewEntries: true, coolingDown: false, hotMomentum: false, label: `Termometro BTC: 50/100 (solo info)` };
     }
 }
 
-// ================= VALUTAZIONE SETUP TECNICO =================
+// ================= VALUTAZIONE SETUP TECNICO SU ENA/EUR =================
 
-function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo) {
+function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
     if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) {
         return { valid: false, score: 0, reason: "Dati insufficienti" };
     }
@@ -462,11 +454,6 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo) {
 
     let score = 0;
     const reasons = [];
-
-    if (btcThermo && btcThermo.hotMomentum) {
-        score += 0.75;
-        reasons.push(`BTC caldo ${btcThermo.temp}/100`);
-    }
 
     score += fib5m.score + (fib15m.score * 0.6);
     reasons.push(fib5m.zone);
@@ -540,30 +527,20 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo) {
     };
 }
 
-// ================= RILEVAMENTO GIRO DI BOA DOPO UN PICCO =================
+// ================= RILEVAMENTO GIRO DI BOA DOPO UN PICCO (SOLO SU ENA) =================
 
-function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, bookInfo, btcThermo) {
-    const coolingDown = Boolean(btcThermo && btcThermo.coolingDown);
-    const effectiveMinProfit = coolingDown ? 0.90 : EARLY_REVERSAL_MIN_GROSS_PCT;
-    const effectiveMinPeak = coolingDown ? 0.98 : EARLY_REVERSAL_PEAK_MIN_PCT;
-    const effectivePullback = coolingDown ? 0.16 : EARLY_REVERSAL_PULLBACK_PCT;
-
-    if (profitPercentage < effectiveMinProfit || peakProfitPct < effectiveMinPeak) {
+function evaluatePeakReversalExit(ohlcv5m, currentPrice, profitPercentage, peakProfitPct, bookInfo) {
+    if (profitPercentage < EARLY_REVERSAL_MIN_GROSS_PCT || peakProfitPct < EARLY_REVERSAL_PEAK_MIN_PCT) {
         return { shouldExit: false, reason: "" };
     }
 
     const pullbackFromPeak = peakProfitPct - profitPercentage;
-    if (pullbackFromPeak < effectivePullback) {
+    if (pullbackFromPeak < EARLY_REVERSAL_PULLBACK_PCT) {
         return { shouldExit: false, reason: "" };
     }
 
     let reversalSignals = 0;
     const reasons = [`picco +${peakProfitPct.toFixed(2)}% -> calo ${pullbackFromPeak.toFixed(2)}%`];
-
-    if (coolingDown) {
-        reversalSignals += 1.5;
-        reasons.push(`termometro BTC freddo (${btcThermo.temp}/100)`);
-    }
 
     if (ohlcv5m && ohlcv5m.length >= 6) {
         const closes5m = ohlcv5m.map(c => c[4]);
@@ -680,6 +657,169 @@ async function evaluateOrderBookForExecution(symbol, side = 'buy') {
     }
 }
 
+// ================= ESECUZIONE IBRIDA LIMIT / MARKET =================
+
+async function waitAndResolveLimitOrder(symbol, orderId, fallbackAmount, maxWaitMs) {
+    const start = Date.now();
+    let lastOrder = null;
+
+    while (Date.now() - start < maxWaitMs) {
+        await new Promise(resolve => setTimeout(resolve, 4000));
+        try {
+            lastOrder = await exchange.fetchOrder(orderId, symbol);
+            const filled = Number(lastOrder?.filled || 0);
+            const remaining = Number(lastOrder?.remaining || 0);
+            const status = lastOrder?.status;
+
+            if (status === 'closed' || (filled > 0 && remaining <= 0)) {
+                return {
+                    completed: true,
+                    partialAmount: filled,
+                    avgPrice: Number(lastOrder?.average || lastOrder?.price || 0)
+                };
+            }
+            if (status === 'canceled' || status === 'expired') {
+                return {
+                    completed: false,
+                    partialAmount: filled,
+                    avgPrice: Number(lastOrder?.average || lastOrder?.price || 0)
+                };
+            }
+        } catch (errPoll) {
+            console.log(`[Poll Ordine Limit ${symbol}]:`, errPoll.message);
+        }
+    }
+
+    let partialAmount = Number(lastOrder?.filled || 0);
+    let avgPrice = Number(lastOrder?.average || lastOrder?.price || 0);
+    try {
+        await exchange.cancelOrder(orderId, symbol);
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        const finalOrder = await exchange.fetchOrder(orderId, symbol);
+        partialAmount = Number(finalOrder?.filled || partialAmount || 0);
+        avgPrice = Number(finalOrder?.average || finalOrder?.price || avgPrice || 0);
+    } catch (errCancel) {
+        try {
+            const check = await exchange.fetchOrder(orderId, symbol);
+            partialAmount = Number(check?.filled || partialAmount || 0);
+            avgPrice = Number(check?.average || check?.price || avgPrice || 0);
+        } catch (_) {}
+    }
+
+    const remainingAmount = Math.max(0, Number(exchange.amountToPrecision(symbol, fallbackAmount - partialAmount)));
+    return {
+        completed: remainingAmount <= MIN_COIN_AMOUNT_FLOOR,
+        partialAmount,
+        remainingAmount,
+        avgPrice
+    };
+}
+
+async function executeSmartBuy(symbol, targetInvestmentSize, bookEval, currentPrice, setup) {
+    const refPrice = bookEval.bestAsk > 0 ? bookEval.bestAsk : currentPrice;
+    const rawAmount = targetInvestmentSize / refPrice;
+    const formattedAmount = Number(exchange.amountToPrecision(symbol, rawAmount));
+    if (!formattedAmount || formattedAmount <= 0) return null;
+
+    const preferMarketNow = !USE_SMART_LIMIT_ORDERS || setup.score >= MIN_ENTRY_SCORE + 2.0;
+
+    if (preferMarketNow) {
+        console.log(`[Buy Market] ~€${targetInvestmentSize} su ${symbol} (Score ${setup.score.toFixed(1)}) | ${setup.reason} | ${bookEval.reason}...`);
+        const buyOrder = await exchange.createMarketBuyOrder(symbol, formattedAmount);
+        const execPrice = (typeof buyOrder?.average === 'number' && buyOrder.average > 0) ? buyOrder.average : refPrice;
+        const execAmount = (typeof buyOrder?.filled === 'number' && buyOrder.filled > 0) ? buyOrder.filled : formattedAmount;
+        return {
+            price: execPrice,
+            amount: execAmount,
+            modeLabel: 'Market'
+        };
+    }
+
+    const limitCandidate = bookEval.bestBid > 0 ? bookEval.bestBid : currentPrice;
+    const limitPrice = Number(exchange.priceToPrecision(symbol, limitCandidate));
+    if (!limitPrice || limitPrice <= 0) {
+        const buyOrder = await exchange.createMarketBuyOrder(symbol, formattedAmount);
+        const execPrice = (typeof buyOrder?.average === 'number' && buyOrder.average > 0) ? buyOrder.average : refPrice;
+        const execAmount = (typeof buyOrder?.filled === 'number' && buyOrder.filled > 0) ? buyOrder.filled : formattedAmount;
+        return { price: execPrice, amount: execAmount, modeLabel: 'Market' };
+    }
+
+    console.log(`[Buy Limit] Provo limit @ €${limitPrice} (~€${targetInvestmentSize}) su ${symbol} (Score ${setup.score.toFixed(1)})...`);
+    const limitOrder = await exchange.createLimitBuyOrder(symbol, formattedAmount, limitPrice);
+    const resolved = await waitAndResolveLimitOrder(symbol, limitOrder.id, formattedAmount, LIMIT_ENTRY_MAX_WAIT_MS);
+
+    if (resolved.completed && resolved.partialAmount > 0) {
+        return {
+            price: resolved.avgPrice > 0 ? resolved.avgPrice : limitPrice,
+            amount: resolved.partialAmount,
+            modeLabel: 'Limit'
+        };
+    }
+
+    const remAmt = resolved.remainingAmount || 0;
+    if (remAmt > 0 && (remAmt * refPrice) >= 3) {
+        const freshBook = await evaluateOrderBookForExecution(symbol, 'buy');
+        if (freshBook.ok) {
+            console.log(`[Buy Fallback Market] Completo residuo ${remAmt} di ${symbol} a mercato...`);
+            const mktOrder = await exchange.createMarketBuyOrder(symbol, remAmt);
+            const mktPrice = (typeof mktOrder?.average === 'number' && mktOrder.average > 0) ? mktOrder.average : (freshBook.bestAsk || refPrice);
+            const mktAmt = (typeof mktOrder?.filled === 'number' && mktOrder.filled > 0) ? mktOrder.filled : remAmt;
+            const totalAmt = resolved.partialAmount + mktAmt;
+            const weightedPrice = totalAmt > 0
+                ? (((resolved.partialAmount * (resolved.avgPrice || limitPrice)) + (mktAmt * mktPrice)) / totalAmt)
+                : mktPrice;
+            return {
+                price: weightedPrice,
+                amount: totalAmt,
+                modeLabel: resolved.partialAmount > 0 ? 'Limit+Market' : 'Market'
+            };
+        }
+    }
+
+    if (resolved.partialAmount > 0 && (resolved.partialAmount * (resolved.avgPrice || limitPrice)) >= MIN_TRACKED_POSITION_EUR) {
+        return {
+            price: resolved.avgPrice > 0 ? resolved.avgPrice : limitPrice,
+            amount: resolved.partialAmount,
+            modeLabel: 'Limit parziale'
+        };
+    }
+
+    return null;
+}
+
+async function executeSmartSell(symbol, freeCoinAmount, currentPrice, sellBook, isStopLossHit, isTpHit, isReversalHit) {
+    const sellAmount = Number(exchange.amountToPrecision(symbol, freeCoinAmount));
+    const amountToSell = sellAmount > 0 ? sellAmount : freeCoinAmount;
+
+    if (!USE_SMART_LIMIT_ORDERS || isStopLossHit || isReversalHit || !sellBook?.ok) {
+        return await exchange.createMarketSellOrder(symbol, amountToSell);
+    }
+
+    const baseBid = sellBook.bestBid > 0 ? sellBook.bestBid : currentPrice;
+    const targetFactor = isTpHit ? (1 + (LIMIT_SELL_BUMP_PCT / 100)) : (1 + ((LIMIT_SELL_BUMP_PCT * 0.5) / 100));
+    const limitPrice = Number(exchange.priceToPrecision(symbol, baseBid * targetFactor));
+
+    if (!limitPrice || limitPrice <= 0) {
+        return await exchange.createMarketSellOrder(symbol, amountToSell);
+    }
+
+    console.log(`[Vendita Limit] Provo limit @ €${limitPrice} su ${symbol}...`);
+    const limitSell = await exchange.createLimitSellOrder(symbol, amountToSell, limitPrice);
+    const resolved = await waitAndResolveLimitOrder(symbol, limitSell.id, amountToSell, LIMIT_EXIT_MAX_WAIT_MS);
+
+    if (resolved.completed) {
+        return limitSell;
+    }
+
+    const remAmt = resolved.remainingAmount || 0;
+    if (remAmt > 0) {
+        console.log(`[Vendita Fallback Market] Chiudo residuo ${remAmt} di ${symbol} a mercato...`);
+        return await exchange.createMarketSellOrder(symbol, remAmt);
+    }
+
+    return limitSell;
+}
+
 // ================= CICLO PRINCIPALE =================
 
 async function runBotLoop() {
@@ -711,7 +851,7 @@ async function runBotLoop() {
                     return !isExcludedAsset(normalizeAssetCode(rawCurrency));
                 });
 
-                // 1. GESTIONE POSIZIONI APERTE (ORDINI IMMEDIATI A MERCATO, ESCLUSI BTC E ETH)
+                // 1. GESTIONE POSIZIONI APERTE (ESCLUSI BTC E ETH)
                 const trackedSymbolsSet = new Set();
 
                 for (const rawCurrency of assetKeys) {
@@ -788,8 +928,7 @@ async function runBotLoop() {
                             currentPrice,
                             profitPercentage,
                             peakProfitPct,
-                            sellBook.ok ? sellBook : null,
-                            btcThermo
+                            sellBook.ok ? sellBook : null
                         );
 
                         const isTpHit = profitPercentage >= FIXED_TP_GROSS_PCT;
@@ -808,9 +947,16 @@ async function runBotLoop() {
                                 continue;
                             }
 
-                            const sellAmount = Number(exchange.amountToPrecision(symbol, freeCoinAmount));
-                            console.log(`[VENDITA IMMEDIATA] Chiusura (${reasonType}) su ${symbol} (PnL: ${profitPercentage.toFixed(2)}%)...`);
-                            const sellRes = await exchange.createMarketSellOrder(symbol, sellAmount > 0 ? sellAmount : freeCoinAmount);
+                            console.log(`[CHIUSURA POSIZIONE] ${reasonType} su ${symbol} (PnL: ${profitPercentage.toFixed(2)}%)...`);
+                            const sellRes = await executeSmartSell(
+                                symbol,
+                                freeCoinAmount,
+                                currentPrice,
+                                sellBook.ok ? sellBook : null,
+                                isStopLossHit,
+                                isTpHit,
+                                reversalExit.shouldExit
+                            );
                             console.log(`[VENDITA OK] ${symbol} chiusa! ID:`, sellRes.id);
                             lastLog = `Chiuso ${symbol} (${reasonType}) - PnL: ${profitPercentage.toFixed(2)}%`;
 
@@ -832,12 +978,6 @@ async function runBotLoop() {
                     }
                 }
 
-                if (!btcThermo.allowNewEntries) {
-                    console.log(`[Termometro BTC] Nuovi ingressi bloccati (${btcThermo.label}).`);
-                    await new Promise(resolve => setTimeout(resolve, 20000));
-                    continue;
-                }
-
                 if (Date.now() - lastBuyTimestamp < BUY_COOLDOWN_MS) {
                     const waitMin = Math.ceil((BUY_COOLDOWN_MS - (Date.now() - lastBuyTimestamp)) / 60000);
                     console.log(`[Cooldown] Attesa ${waitMin}m prima del prossimo ingresso da €${ORDER_SIZE_EUR}.`);
@@ -845,7 +985,7 @@ async function runBotLoop() {
                     continue;
                 }
 
-                // 2. SCANNER OPPORTUNITÀ SOLO SULLA TUA WATCHLIST (ORDINI IMMEDIATI A MERCATO)
+                // 2. SCANNER OPPORTUNITÀ SOLO SU ENA/EUR (A PRESCINDERE DA BTC)
                 for (const symbol of activeWatchlist) {
                     try {
                         const baseCurrency = symbol.split('/')[0];
@@ -864,7 +1004,7 @@ async function runBotLoop() {
                         const existingTotalAmt = matchingKeys.reduce((sum, k) => sum + (totalBalances[k] || 0), 0);
                         if (isMeaningfulHolding(existingTotalAmt, currentPrice)) continue;
 
-                        const setup = evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo);
+                        const setup = evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m);
                         if (!setup.valid) continue;
 
                         const bookEval = await evaluateOrderBookForExecution(symbol, 'buy');
@@ -877,34 +1017,21 @@ async function runBotLoop() {
                         if (eurBalance < targetInvestmentSize) targetInvestmentSize = eurBalance;
 
                         if (eurBalance >= ORDER_SIZE_EUR || eurBalance >= 5) {
-                            const refPrice = bookEval.bestAsk > 0 ? bookEval.bestAsk : currentPrice;
-                            const rawAmount = targetInvestmentSize / refPrice;
-                            const formattedAmount = Number(exchange.amountToPrecision(symbol, rawAmount));
-
-                            if (!formattedAmount || formattedAmount <= 0) continue;
-
-                            console.log(`[Buy Immediato] Mercato ~€${targetInvestmentSize} su ${symbol} (Score ${setup.score.toFixed(1)}) | ${setup.reason} | ${bookEval.reason}...`);
-
                             try {
-                                const buyOrder = await exchange.createMarketBuyOrder(symbol, formattedAmount);
-                                const execPrice = (typeof buyOrder?.average === 'number' && buyOrder.average > 0)
-                                    ? buyOrder.average
-                                    : refPrice;
-                                const execAmount = (typeof buyOrder?.filled === 'number' && buyOrder.filled > 0)
-                                    ? buyOrder.filled
-                                    : formattedAmount;
-
-                                activePositions[symbol] = {
-                                    entryPrice: execPrice,
-                                    amount: execAmount,
-                                    time: Date.now(),
-                                    peakProfitPct: 0
-                                };
-                                lastBuyTimestamp = Date.now();
-                                console.log(`[BUY MARKET OK] Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} @ €${execPrice} | ${setup.reason}`);
-                                lastLog = `Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} (Market)`;
-                                await new Promise(resolve => setTimeout(resolve, 5000));
-                                break;
+                                const bought = await executeSmartBuy(symbol, targetInvestmentSize, bookEval, currentPrice, setup);
+                                if (bought && bought.amount > 0) {
+                                    activePositions[symbol] = {
+                                        entryPrice: bought.price,
+                                        amount: bought.amount,
+                                        time: Date.now(),
+                                        peakProfitPct: 0
+                                    };
+                                    lastBuyTimestamp = Date.now();
+                                    console.log(`[BUY ${bought.modeLabel.toUpperCase()} OK] Acquistati ~€${(bought.amount * bought.price).toFixed(2)} di ${symbol} @ €${bought.price} | ${setup.reason}`);
+                                    lastLog = `Acquistati ~€${(bought.amount * bought.price).toFixed(2)} di ${symbol} (${bought.modeLabel})`;
+                                    await new Promise(resolve => setTimeout(resolve, 5000));
+                                    break;
+                                }
                             } catch (orderErr) {
                                 console.log(`[ERRORE ORDINE KRAKEN su ${symbol}]:`, orderErr.message);
                             }
@@ -923,7 +1050,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Watchlist Immediato + Giro di Boa + Termometro BTC in ascolto sulla porta ${PORT}`);
+    console.log(`Server Solo ENA/EUR (No filtro BTC) + Giro di Boa in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
