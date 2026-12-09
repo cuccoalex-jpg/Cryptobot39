@@ -15,8 +15,9 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Ordini Immediati avviato: Solo Watchlist, No BTC/ETH, Fibo + MA + Incrocio MA + Bollinger + SAR + RSI + Volumi (10€).";
+let lastLog = "Bot Rimbalzi & Watchlist avviato: Sfrutta Ipervenduto in rimbalzo + Boost se BTC va, No BTC/ETH in portafoglio (10€).";
 let activeWatchlist = [];
+let btcContextLabel = "BTC: in lettura...";
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
@@ -45,6 +46,13 @@ const TRAILING_FLOOR_GROSS_PCT = 0.65;
 const TRAILING_PULLBACK_PCT = 0.35;
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
 
+// Soglie Ipervenduto (sfruttato sul rimbalzo) / Ipercomprato (evitato sulle punte)
+const RSI_OVERSOLD_STRONG = 35;
+const RSI_OVERSOLD_SOFT = 42;
+const RSI_OVERBOUGHT_WARN = 64;
+const RSI_OVERBOUGHT_BLOCK_5M = 70;
+const RSI_OVERBOUGHT_BLOCK_15M = 72;
+
 // Order Book: controllo spread e profondità prima dell'ordine immediato
 const MAX_ALLOWED_SPREAD_PCT = 0.50;
 const MIN_BOOK_DEPTH_EUR = 150;
@@ -61,10 +69,11 @@ const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
 app.get('/', (req, res) => {
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Watchlist Immediato</title></head>
+            <head><title>Cryptobot39 - Watchlist Rimbalzi</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Ordini Immediati - Solo Watchlist) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Rimbalzi Ipervenduto + Boost BTC) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
+                <p><b>${btcContextLabel}</b></p>
                 <p><b>Esecuzione:</b> Immediata (Market) | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop/Fast Cut:</b> ${STOP_LOSS_FAST_CUT_PCT}% | <b>Tempo:</b> Illimitato</p>
                 <p><b>Posizioni Attive (>= €${MIN_TRACKED_POSITION_EUR}):</b> ${Object.keys(activePositions).length > 0 ? Object.keys(activePositions).join(', ') : 'Nessuna'}</p>
                 <p><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
@@ -300,9 +309,47 @@ function interpretVolume(lastCandle, prevCandle, avgVol) {
     return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false };
 }
 
-// ================= VALUTAZIONE SETUP TECNICO =================
+// ================= CONTROLLO RAPIDO SE BTC SEMBRA ANDARE =================
 
-function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
+async function checkBitcoinMomentum() {
+    const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
+    if (!btcSymbol) {
+        return { isGoing: false, chg15mPct: 0, label: "BTC: ND" };
+    }
+
+    try {
+        const btc5m = await exchange.fetchOHLCV(btcSymbol, '5m', undefined, 25);
+        if (!btc5m || btc5m.length < 15) {
+            return { isGoing: false, chg15mPct: 0, label: "BTC: dati brevi" };
+        }
+
+        const closes = btc5m.map(c => c[4]);
+        const price = closes[closes.length - 1];
+        const price15mAgo = closes[closes.length - 4] || price;
+        const chg15mPct = price15mAgo > 0 ? ((price - price15mAgo) / price15mAgo) * 100 : 0;
+
+        const ema9 = calculateEMA(closes, 9);
+        const ema21 = calculateEMA(closes, 21);
+        const last = btc5m[btc5m.length - 1];
+        const greenNow = last[4] >= last[1];
+
+        const isGoing =
+            chg15mPct >= 0.12 ||
+            (ema9 && ema21 && price > ema9 && ema9 >= ema21 && greenNow);
+
+        return {
+            isGoing,
+            chg15mPct,
+            label: `BTC: ${isGoing ? 'IN SPINTA' : 'NEUTRO/STALLO'} (15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`
+        };
+    } catch (e) {
+        return { isGoing: false, chg15mPct: 0, label: "BTC: ND" };
+    }
+}
+
+// ================= VALUTAZIONE SETUP TECNICO (SFRUTTA RIMBALZI IPERVENDUTO + BTC) =================
+
+function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
     if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) {
         return { valid: false, score: 0, reason: "Dati insufficienti" };
     }
@@ -319,6 +366,8 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
 
     const currentPrice = closes5m[closes5m.length - 1];
     const prevClose5m = closes5m[closes5m.length - 2];
+    const last5m = ohlcv5m[ohlcv5m.length - 1];
+    const isRebounding5m = currentPrice >= prevClose5m && last5m[4] >= last5m[1] * 0.998;
 
     const fib5m = evaluateFibonacciZone(ohlcv5m, currentPrice);
     const fib15m = evaluateFibonacciZone(ohlcv15m, currentPrice);
@@ -341,8 +390,17 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
     const rsi5m = calculateRSI(closes5m, 14);
     const rsi15m = calculateRSI(closes15m, 14);
 
+    // Blocco diretto solo su ipercomprato tirato
+    if (rsi5m >= RSI_OVERBOUGHT_BLOCK_5M || rsi15m >= RSI_OVERBOUGHT_BLOCK_15M) {
+        return {
+            valid: false,
+            score: 0,
+            reason: `Ipercomprato (RSI5m ${rsi5m.toFixed(0)}, RSI15m ${rsi15m.toFixed(0)})`
+        };
+    }
+
     const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
-    const volCtx = interpretVolume(ohlcv5m[ohlcv5m.length - 1], ohlcv5m[ohlcv5m.length - 2], avgVol5m);
+    const volCtx = interpretVolume(last5m, ohlcv5m[ohlcv5m.length - 2], avgVol5m);
     if (volCtx.toxic) {
         return { valid: false, score: -2, reason: volCtx.label };
     }
@@ -355,6 +413,12 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
 
     let score = 0;
     const reasons = [];
+
+    // Se BTC sembra andare, diamo una spinta ai setup in rimbalzo
+    if (btcMom && btcMom.isGoing) {
+        score += 0.85;
+        reasons.push("Boost BTC in spinta");
+    }
 
     score += fib5m.score + (fib15m.score * 0.6);
     reasons.push(fib5m.zone);
@@ -371,14 +435,14 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
         reasons.push("Sopra MA15m");
     }
 
-    if (bb5m && currentPrice <= bb5m.middle && currentPrice >= bb5m.lower * 0.996 && currentPrice >= prevClose5m) {
-        score += 1.25;
-        reasons.push("BB 5m rimbalzo");
+    if (bb5m && currentPrice <= bb5m.middle && currentPrice >= bb5m.lower * 0.995 && isRebounding5m) {
+        score += 1.4;
+        reasons.push("Rimbalzo BB bassa/media 5m");
     } else if (bb5m && currentPrice > bb5m.middle && currentPrice < bb5m.upper && currentPrice >= prevClose5m) {
         score += 0.75;
         reasons.push("BB 5m spinta");
     }
-    if (bb15m && currentPrice >= bb15m.lower * 0.996 && currentPrice <= bb15m.upper) {
+    if (bb15m && currentPrice >= bb15m.lower * 0.995 && currentPrice <= bb15m.upper) {
         score += 0.5;
         reasons.push("BB 15m OK");
     }
@@ -387,7 +451,7 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
         score += sar5m.flippedNow ? 1.5 : 1.0;
         reasons.push(sar5m.flippedNow ? "SAR5m GIRATO LONG" : "SAR5m sotto");
     } else if (sar5m && !sar5m.isLong) {
-        score -= 1.0;
+        score -= 0.75;
         reasons.push("SAR5m sopra");
     }
     if (sar15m && sar15m.isLong) {
@@ -395,12 +459,42 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
         reasons.push("SAR15m sotto");
     }
 
-    if (rsi5m >= 28 && rsi5m <= 62 && currentPrice >= prevClose5m) {
-        score += 1.25;
+    // Sfruttiamo l'ipervenduto quando c'è rimbalzo; penalizziamo l'ipercomprato
+    if (rsi5m <= RSI_OVERSOLD_STRONG) {
+        if (isRebounding5m) {
+            score += 2.2;
+            reasons.push(`RIMBALZO IPERVENDUTO RSI5m ${rsi5m.toFixed(0)}`);
+        } else {
+            score -= 0.5;
+            reasons.push(`Ipervenduto in calo RSI5m ${rsi5m.toFixed(0)}`);
+        }
+    } else if (rsi5m <= RSI_OVERSOLD_SOFT) {
+        if (isRebounding5m) {
+            score += 1.5;
+            reasons.push(`Rimbalzo zona bassa RSI5m ${rsi5m.toFixed(0)}`);
+        } else {
+            score += 0.3;
+            reasons.push(`Zona bassa RSI5m ${rsi5m.toFixed(0)}`);
+        }
+    } else if (rsi5m > RSI_OVERSOLD_SOFT && rsi5m < RSI_OVERBOUGHT_WARN) {
+        score += 1.0;
         reasons.push(`RSI5m ${rsi5m.toFixed(0)}`);
-    } else if (rsi5m > 70 || rsi15m > 72) {
-        score -= 2.0;
-        reasons.push(`RSI tirato ${rsi5m.toFixed(0)}`);
+    } else if (rsi5m >= RSI_OVERBOUGHT_WARN) {
+        score -= 2.2;
+        reasons.push(`Quasi ipercomprato RSI5m ${rsi5m.toFixed(0)}`);
+    }
+
+    if (rsi15m <= RSI_OVERSOLD_SOFT && isRebounding5m) {
+        score += 0.6;
+        reasons.push(`RSI15m rimbalzo ${rsi15m.toFixed(0)}`);
+    } else if (rsi15m >= 66) {
+        score -= 1.2;
+        reasons.push(`RSI15m alto ${rsi15m.toFixed(0)}`);
+    }
+
+    if (bb5m && currentPrice > bb5m.upper && rsi5m >= RSI_OVERBOUGHT_WARN) {
+        score -= 1.5;
+        reasons.push("Sopra BB alta in eccesso");
     }
 
     score += volCtx.scoreDelta;
@@ -420,7 +514,7 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m) {
         reasons.push(`Res vicina +${roomToResPct.toFixed(1)}%`);
     }
 
-    const valid = currentPrice >= prevClose5m && score >= MIN_ENTRY_SCORE;
+    const valid = isRebounding5m && score >= MIN_ENTRY_SCORE;
     return {
         valid,
         score,
@@ -483,9 +577,12 @@ async function runBotLoop() {
                     return !isExcludedAsset(base) && exchange.markets[sym] && exchange.markets[sym].active;
                 });
 
+                const btcMom = await checkBitcoinMomentum();
+                btcContextLabel = btcMom.label;
+
                 const balance = await exchange.fetchBalance();
                 const eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
-                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie`);
+                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie | ${btcMom.label}`);
 
                 const totalBalances = balance.total || {};
 
@@ -629,7 +726,7 @@ async function runBotLoop() {
                         const existingTotalAmt = matchingKeys.reduce((sum, k) => sum + (totalBalances[k] || 0), 0);
                         if (isMeaningfulHolding(existingTotalAmt, currentPrice)) continue;
 
-                        const setup = evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m);
+                        const setup = evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom);
                         if (!setup.valid) continue;
 
                         const bookEval = await evaluateOrderBookForExecution(symbol, 'buy');
@@ -688,7 +785,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Watchlist Immediato in ascolto sulla porta ${PORT}`);
+    console.log(`Server Watchlist Rimbalzi + Boost BTC in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
