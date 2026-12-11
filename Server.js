@@ -15,9 +15,15 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Rimbalzi & Watchlist avviato: Sfrutta Ipervenduto in rimbalzo + Boost se BTC va, No BTC/ETH in portafoglio (10€).";
+let lastLog = "Bot Opportunità & Profitto avviato: Termometro BTC + Vista Posizioni Aperte + Watchlist completa (10€).";
 let activeWatchlist = [];
-let btcContextLabel = "BTC: in lettura...";
+let btcThermometer = {
+    temp: 50,
+    hotMomentum: false,
+    coolingDown: false,
+    chg15mPct: 0,
+    label: "Termometro BTC: 50/100 (NEUTRO)"
+};
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
@@ -61,25 +67,85 @@ const MIN_BOOK_DEPTH_EUR = 150;
 const MIN_TRACKED_POSITION_EUR = 1.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.002;
 
-// Selezione & ritmo ingressi
-const MIN_ENTRY_SCORE = 6.0;
-const BUY_COOLDOWN_MS = 4 * 60 * 1000;
+// Selezione severa su opportunità reale & spazio di profitto
+const MIN_ENTRY_SCORE = 7.0;
+const MIN_ROOM_TO_RESISTANCE_PCT = 1.35;
+const BUY_COOLDOWN_MS = 5 * 60 * 1000;
 const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
+
+function renderOpenPositionsHtml() {
+    const entries = Object.entries(activePositions);
+    if (entries.length === 0) {
+        return `<p>Nessuna posizione aperta sopra €${MIN_TRACKED_POSITION_EUR.toFixed(2)}.</p>`;
+    }
+
+    const rows = entries.map(([sym, pos]) => {
+        const curPrice = pos.currentPrice || pos.entryPrice || 0;
+        const amt = pos.amount || 0;
+        const valEur = amt * curPrice;
+        const pnlPct = typeof pos.pnlPct === 'number'
+            ? pos.pnlPct
+            : (pos.entryPrice > 0 ? ((curPrice - pos.entryPrice) / pos.entryPrice) * 100 : 0);
+        const peakPct = typeof pos.peakProfitPct === 'number' ? pos.peakProfitPct : 0;
+        const mins = pos.time ? Math.floor((Date.now() - pos.time) / 60000) : 0;
+        const pnlColor = pnlPct >= 0 ? '#4ade80' : '#f87171';
+
+        return `
+            <tr>
+                <td style="padding:8px;border-bottom:1px solid #333;"><b>${sym}</b></td>
+                <td style="padding:8px;border-bottom:1px solid #333;">${amt}</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">€${Number(pos.entryPrice || 0).toFixed(6)}</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">€${Number(curPrice).toFixed(6)}</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">€${valEur.toFixed(2)}</td>
+                <td style="padding:8px;border-bottom:1px solid #333;color:${pnlColor};"><b>${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%</b></td>
+                <td style="padding:8px;border-bottom:1px solid #333;">+${peakPct.toFixed(2)}%</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">${mins}m</td>
+            </tr>
+        `;
+    }).join('');
+
+    return `
+        <table style="width:100%;border-collapse:collapse;margin-top:10px;background:#1a1a1a;">
+            <thead>
+                <tr style="background:#242424;text-align:left;">
+                    <th style="padding:8px;">Coppia</th>
+                    <th style="padding:8px;">Quantità</th>
+                    <th style="padding:8px;">Carico</th>
+                    <th style="padding:8px;">Attuale</th>
+                    <th style="padding:8px;">Valore €</th>
+                    <th style="padding:8px;">PnL %</th>
+                    <th style="padding:8px;">Picco %</th>
+                    <th style="padding:8px;">Aperta</th>
+                </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+        </table>
+    `;
+}
 
 app.get('/', (req, res) => {
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Watchlist Rimbalzi</title></head>
+            <head><title>Cryptobot39 - Termometro BTC & Posizioni</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Rimbalzi Ipervenduto + Boost BTC) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Termometro BTC + Posizioni Aperte) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
-                <p><b>${btcContextLabel}</b></p>
-                <p><b>Esecuzione:</b> Immediata (Market) | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop/Fast Cut:</b> ${STOP_LOSS_FAST_CUT_PCT}% | <b>Tempo:</b> Illimitato</p>
-                <p><b>Posizioni Attive (>= €${MIN_TRACKED_POSITION_EUR}):</b> ${Object.keys(activePositions).length > 0 ? Object.keys(activePositions).join(', ') : 'Nessuna'}</p>
-                <p><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
+                <p><b>${btcThermometer.label}</b></p>
+                <p><b>Filtro Ingresso:</b> Score >= ${MIN_ENTRY_SCORE} | Spazio Res >= +${MIN_ROOM_TO_RESISTANCE_PCT}% | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <h3>Posizioni Già Aperte (>= €${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
+                ${renderOpenPositionsHtml()}
+                <p style="margin-top:16px;"><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
             </body>
         </html>
     `);
+});
+
+app.get('/api/positions', (req, res) => {
+    res.json({
+        success: true,
+        btcThermometer,
+        positions: activePositions
+    });
 });
 
 app.post('/api/toggle', (req, res) => {
@@ -309,57 +375,105 @@ function interpretVolume(lastCandle, prevCandle, avgVol) {
     return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false };
 }
 
-// ================= CONTROLLO RAPIDO SE BTC SEMBRA ANDARE =================
+// ================= TERMOMETRO BTC (COME UN TEMPO + BOOST SPINTA) =================
 
-async function checkBitcoinMomentum() {
+async function checkBitcoinThermometer() {
     const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
     if (!btcSymbol) {
-        return { isGoing: false, chg15mPct: 0, label: "BTC: ND" };
+        return { temp: 50, hotMomentum: false, coolingDown: false, chg15mPct: 0, label: "Termometro BTC: 50/100 (ND)" };
     }
 
     try {
-        const btc5m = await exchange.fetchOHLCV(btcSymbol, '5m', undefined, 25);
-        if (!btc5m || btc5m.length < 15) {
-            return { isGoing: false, chg15mPct: 0, label: "BTC: dati brevi" };
+        const [btc5m, btc15m] = await Promise.all([
+            exchange.fetchOHLCV(btcSymbol, '5m', undefined, 30),
+            exchange.fetchOHLCV(btcSymbol, '15m', undefined, 30)
+        ]);
+
+        if (!btc5m || btc5m.length < 22 || !btc15m || btc15m.length < 22) {
+            return { temp: 50, hotMomentum: false, coolingDown: false, chg15mPct: 0, label: "Termometro BTC: 50/100 (dati brevi)" };
         }
 
-        const closes = btc5m.map(c => c[4]);
-        const price = closes[closes.length - 1];
-        const price15mAgo = closes[closes.length - 4] || price;
+        const closes5m = btc5m.map(c => c[4]);
+        const closes15m = btc15m.map(c => c[4]);
+        const price = closes5m[closes5m.length - 1];
+        const price15mAgo = closes5m[closes5m.length - 4] || price;
+        const price30mAgo = closes5m[closes5m.length - 7] || price;
         const chg15mPct = price15mAgo > 0 ? ((price - price15mAgo) / price15mAgo) * 100 : 0;
+        const chg30mPct = price30mAgo > 0 ? ((price - price30mAgo) / price30mAgo) * 100 : 0;
 
-        const ema9 = calculateEMA(closes, 9);
-        const ema21 = calculateEMA(closes, 21);
-        const last = btc5m[btc5m.length - 1];
-        const greenNow = last[4] >= last[1];
+        const ema9_5m = calculateEMA(closes5m, 9);
+        const ema21_5m = calculateEMA(closes5m, 21);
+        const ema9_15m = calculateEMA(closes15m, 9);
+        const sar5m = calculateParabolicSAR(btc5m, 0.02, 0.2);
+        const rsi5m = calculateRSI(closes5m, 14);
 
-        const isGoing =
-            chg15mPct >= 0.12 ||
-            (ema9 && ema21 && price > ema9 && ema9 >= ema21 && greenNow);
+        const last5m = btc5m[btc5m.length - 1];
+        const prev5m = btc5m[btc5m.length - 2];
+        const twoRed5m = last5m[4] < last5m[1] && prev5m[4] < prev5m[1];
+        const twoGreen5m = last5m[4] > last5m[1] && prev5m[4] > prev5m[1];
+
+        let temp = 50;
+        if (chg15mPct >= 0.40) temp += 14;
+        else if (chg15mPct >= 0.15) temp += 8;
+        else if (chg15mPct <= -0.40) temp -= 18;
+        else if (chg15mPct <= -0.15) temp -= 9;
+
+        if (chg30mPct >= 0.60) temp += 10;
+        else if (chg30mPct <= -0.60) temp -= 14;
+
+        if (ema9_5m && ema21_5m) {
+            if (price > ema9_5m && ema9_5m > ema21_5m) temp += 10;
+            else if (price < ema9_5m && ema9_5m < ema21_5m) temp -= 14;
+        }
+        if (ema9_15m) temp += price >= ema9_15m ? 5 : -6;
+        if (sar5m) temp += sar5m.isLong ? 6 : -8;
+        if (rsi5m >= 58 && rsi5m <= 74) temp += 4;
+        else if (rsi5m <= 36) temp -= 8;
+
+        if (twoGreen5m) temp += 4;
+        if (twoRed5m) temp -= 6;
+
+        temp = Math.max(0, Math.min(100, Math.round(temp)));
+
+        const hotMomentum = temp >= 62 || chg15mPct >= 0.15;
+        const coolingDown = temp <= 35 || twoRed5m;
+
+        let stato = "NEUTRO";
+        if (temp >= 65) stato = "CALDO / IN SPINTA";
+        else if (temp >= 55) stato = "TIEPIDO / POSITIVO";
+        else if (temp <= 35) stato = "FREDDO / IN CALO";
+        else if (temp <= 45) stato = "DEBOLE";
+
+        const label = `Termometro BTC: ${temp}/100 (${stato} | 15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
 
         return {
-            isGoing,
+            temp,
+            hotMomentum,
+            coolingDown,
             chg15mPct,
-            label: `BTC: ${isGoing ? 'IN SPINTA' : 'NEUTRO/STALLO'} (15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`
+            chg30mPct,
+            label
         };
     } catch (e) {
-        return { isGoing: false, chg15mPct: 0, label: "BTC: ND" };
+        return { temp: 50, hotMomentum: false, coolingDown: false, chg15mPct: 0, label: "Termometro BTC: 50/100 (ND)" };
     }
 }
 
-// ================= VALUTAZIONE SETUP TECNICO (SFRUTTA RIMBALZI IPERVENDUTO + BTC) =================
+// ================= VALUTAZIONE SETUP TECNICO (OPPORTUNITÀ REALE & SPAZIO DI PROFITTO) =================
 
-function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
+function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo) {
     if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) {
         return { valid: false, score: 0, reason: "Dati insufficienti" };
     }
 
     const closes5m = ohlcv5m.map(c => c[4]);
     const lows5m = ohlcv5m.map(c => c[3]);
+    const highs5m = ohlcv5m.map(c => c[2]);
     const vols5m = ohlcv5m.map(c => c[5]);
 
     const closes15m = ohlcv15m.map(c => c[4]);
     const lows15m = ohlcv15m.map(c => c[3]);
+    const highs15m = ohlcv15m.map(c => c[2]);
 
     const lows30m = ohlcv30m.map(c => c[3]);
     const highs30m = ohlcv30m.map(c => c[2]);
@@ -390,7 +504,6 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
     const rsi5m = calculateRSI(closes5m, 14);
     const rsi15m = calculateRSI(closes15m, 14);
 
-    // Blocco diretto solo su ipercomprato tirato
     if (rsi5m >= RSI_OVERBOUGHT_BLOCK_5M || rsi15m >= RSI_OVERBOUGHT_BLOCK_15M) {
         return {
             valid: false,
@@ -408,16 +521,30 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
     const sup5m = Math.min(...lows5m.slice(-16, -1));
     const sup15m = Math.min(...lows15m.slice(-16, -1));
     const sup30m = Math.min(...lows30m.slice(-16, -1));
+
+    const res5m = Math.max(...highs5m.slice(-12, -1));
+    const res15m = Math.max(...highs15m.slice(-12, -1));
     const res30m = Math.max(...highs30m.slice(-12));
-    const roomToResPct = currentPrice > 0 ? ((res30m - currentPrice) / currentPrice) * 100 : 0;
+
+    const room5m = res5m > currentPrice ? ((res5m - currentPrice) / currentPrice) * 100 : 999;
+    const room15m = res15m > currentPrice ? ((res15m - currentPrice) / currentPrice) * 100 : 999;
+    const room30m = res30m > currentPrice ? ((res30m - currentPrice) / currentPrice) * 100 : 999;
+    const nearestResPct = Math.min(room5m, room15m, room30m);
+
+    if (nearestResPct < MIN_ROOM_TO_RESISTANCE_PCT) {
+        return {
+            valid: false,
+            score: 0,
+            reason: `Spazio profitto scarso (res a +${nearestResPct.toFixed(2)}% < +${MIN_ROOM_TO_RESISTANCE_PCT}%)`
+        };
+    }
 
     let score = 0;
     const reasons = [];
 
-    // Se BTC sembra andare, diamo una spinta ai setup in rimbalzo
-    if (btcMom && btcMom.isGoing) {
+    if (btcThermo && btcThermo.hotMomentum) {
         score += 0.85;
-        reasons.push("Boost BTC in spinta");
+        reasons.push(`Boost BTC ${btcThermo.temp}/100`);
     }
 
     score += fib5m.score + (fib15m.score * 0.6);
@@ -459,7 +586,6 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
         reasons.push("SAR15m sotto");
     }
 
-    // Sfruttiamo l'ipervenduto quando c'è rimbalzo; penalizziamo l'ipercomprato
     if (rsi5m <= RSI_OVERSOLD_STRONG) {
         if (isRebounding5m) {
             score += 2.2;
@@ -509,9 +635,10 @@ function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom) {
         score += 1.0;
         reasons.push("Su supporto");
     }
-    if (roomToResPct < 1.1) {
-        score -= 1.25;
-        reasons.push(`Res vicina +${roomToResPct.toFixed(1)}%`);
+
+    if (nearestResPct >= FIXED_TP_GROSS_PCT) {
+        score += 0.75;
+        reasons.push(`Spazio ampia res +${nearestResPct.toFixed(1)}%`);
     }
 
     const valid = isRebounding5m && score >= MIN_ENTRY_SCORE;
@@ -577,12 +704,11 @@ async function runBotLoop() {
                     return !isExcludedAsset(base) && exchange.markets[sym] && exchange.markets[sym].active;
                 });
 
-                const btcMom = await checkBitcoinMomentum();
-                btcContextLabel = btcMom.label;
+                btcThermometer = await checkBitcoinThermometer();
 
                 const balance = await exchange.fetchBalance();
                 const eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
-                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie | ${btcMom.label}`);
+                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie | ${btcThermometer.label}`);
 
                 const totalBalances = balance.total || {};
 
@@ -594,8 +720,9 @@ async function runBotLoop() {
                     return !isExcludedAsset(normalizeAssetCode(rawCurrency));
                 });
 
-                // 1. GESTIONE POSIZIONI APERTE (ORDINI IMMEDIATI A MERCATO, ESCLUSI BTC E ETH)
+                // 1. GESTIONE E VISTA POSIZIONI GIÀ APERTE (ORDINI IMMEDIATI A MERCATO, ESCLUSI BTC E ETH)
                 const trackedSymbolsSet = new Set();
+                const openSummaryList = [];
 
                 for (const rawCurrency of assetKeys) {
                     const cleanCurrency = normalizeAssetCode(rawCurrency);
@@ -641,152 +768,6 @@ async function runBotLoop() {
                                     entryTime = lastBuy.timestamp || Date.now();
                                 }
                             } catch (e) {}
-                            activePositions[symbol] = { entryPrice, time: entryTime, peakProfitPct: 0 };
                         }
 
                         const profitPercentage = ((currentPrice - entryPrice) / entryPrice) * 100;
-                        if (profitPercentage > peakProfitPct) {
-                            peakProfitPct = profitPercentage;
-                            activePositions[symbol].peakProfitPct = peakProfitPct;
-                        }
-
-                        const minutesOpen = (Date.now() - entryTime) / (1000 * 60);
-
-                        let isTrailingHit = false;
-                        if (peakProfitPct >= TRAILING_ARM_GROSS_PCT) {
-                            const trailingStopLevel = Math.max(TRAILING_FLOOR_GROSS_PCT, peakProfitPct - TRAILING_PULLBACK_PCT);
-                            if (profitPercentage <= trailingStopLevel) {
-                                isTrailingHit = true;
-                            }
-                        }
-
-                        const isTpHit = profitPercentage >= FIXED_TP_GROSS_PCT;
-                        const isStopLossHit = profitPercentage <= STOP_LOSS_FAST_CUT_PCT;
-
-                        console.log(`[Posizione] ${symbol} (€${(freeCoinAmount * currentPrice).toFixed(2)}) | PnL: ${profitPercentage.toFixed(2)}% | Picco: +${peakProfitPct.toFixed(2)}% | TP: +${FIXED_TP_GROSS_PCT}% | Aperta: ${minutesOpen.toFixed(0)}m`);
-
-                        if (isTpHit || isTrailingHit || isStopLossHit) {
-                            let reasonType = `TP LORDO (+${FIXED_TP_GROSS_PCT}%)`;
-                            if (isStopLossHit) reasonType = `STOP LOSS / FAST CUT (${STOP_LOSS_FAST_CUT_PCT}%)`;
-                            else if (isTrailingHit) reasonType = `TRAILING PROTETTIVO (picco +${peakProfitPct.toFixed(2)}%)`;
-
-                            const sellBook = await evaluateOrderBookForExecution(symbol, 'sell');
-                            if (!sellBook.ok && !isStopLossHit) {
-                                console.log(`[BOOK VENDITA IN ATTESA] ${symbol}: ${sellBook.reason}. Rimando chiusura.`);
-                                continue;
-                            }
-
-                            const sellAmount = Number(exchange.amountToPrecision(symbol, freeCoinAmount));
-                            console.log(`[VENDITA IMMEDIATA] Chiusura (${reasonType}) su ${symbol} (PnL: ${profitPercentage.toFixed(2)}%)...`);
-                            const sellRes = await exchange.createMarketSellOrder(symbol, sellAmount > 0 ? sellAmount : freeCoinAmount);
-                            console.log(`[VENDITA OK] ${symbol} chiusa! ID:`, sellRes.id);
-                            lastLog = `Chiuso ${symbol} (${reasonType}) - PnL: ${profitPercentage.toFixed(2)}%`;
-
-                            delete activePositions[symbol];
-                            if (isStopLossHit) {
-                                lastBuyTimestamp = Date.now();
-                                stoppedSymbolsCooldown[symbol] = Date.now() + SYMBOL_STOP_COOLDOWN_MS;
-                            }
-                            await new Promise(resolve => setTimeout(resolve, 3000));
-                        }
-                    } catch (errPort) {
-                        console.log(`Errore asset ${symbol}:`, errPort.message);
-                    }
-                }
-
-                for (const keySym of Object.keys(activePositions)) {
-                    if (!trackedSymbolsSet.has(keySym)) {
-                        delete activePositions[keySym];
-                    }
-                }
-
-                if (Date.now() - lastBuyTimestamp < BUY_COOLDOWN_MS) {
-                    const waitMin = Math.ceil((BUY_COOLDOWN_MS - (Date.now() - lastBuyTimestamp)) / 60000);
-                    console.log(`[Cooldown] Attesa ${waitMin}m prima del prossimo ingresso da €${ORDER_SIZE_EUR}.`);
-                    await new Promise(resolve => setTimeout(resolve, 20000));
-                    continue;
-                }
-
-                // 2. SCANNER OPPORTUNITÀ SOLO SULLA TUA WATCHLIST (ORDINI IMMEDIATI A MERCATO)
-                for (const symbol of activeWatchlist) {
-                    try {
-                        const baseCurrency = symbol.split('/')[0];
-                        if (isExcludedAsset(baseCurrency) || !exchange.markets[symbol]) continue;
-                        if (stoppedSymbolsCooldown[symbol] && Date.now() < stoppedSymbolsCooldown[symbol]) continue;
-
-                        const [ohlcv5m, ohlcv15m, ohlcv30m] = await Promise.all([
-                            exchange.fetchOHLCV(symbol, '5m', undefined, 55),
-                            exchange.fetchOHLCV(symbol, '15m', undefined, 55),
-                            exchange.fetchOHLCV(symbol, '30m', undefined, 30)
-                        ]);
-                        if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) continue;
-
-                        const currentPrice = ohlcv5m[ohlcv5m.length - 1][4];
-                        const matchingKeys = Object.keys(totalBalances).filter(k => normalizeAssetCode(k) === baseCurrency);
-                        const existingTotalAmt = matchingKeys.reduce((sum, k) => sum + (totalBalances[k] || 0), 0);
-                        if (isMeaningfulHolding(existingTotalAmt, currentPrice)) continue;
-
-                        const setup = evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcMom);
-                        if (!setup.valid) continue;
-
-                        const bookEval = await evaluateOrderBookForExecution(symbol, 'buy');
-                        if (!bookEval.ok) {
-                            console.log(`[Book Filtro Buy] ${symbol} saltato: ${bookEval.reason}`);
-                            continue;
-                        }
-
-                        let targetInvestmentSize = ORDER_SIZE_EUR;
-                        if (eurBalance < targetInvestmentSize) targetInvestmentSize = eurBalance;
-
-                        if (eurBalance >= ORDER_SIZE_EUR || eurBalance >= 5) {
-                            const refPrice = bookEval.bestAsk > 0 ? bookEval.bestAsk : currentPrice;
-                            const rawAmount = targetInvestmentSize / refPrice;
-                            const formattedAmount = Number(exchange.amountToPrecision(symbol, rawAmount));
-
-                            if (!formattedAmount || formattedAmount <= 0) continue;
-
-                            console.log(`[Buy Immediato] Mercato ~€${targetInvestmentSize} su ${symbol} (Score ${setup.score.toFixed(1)}) | ${setup.reason} | ${bookEval.reason}...`);
-
-                            try {
-                                const buyOrder = await exchange.createMarketBuyOrder(symbol, formattedAmount);
-                                const execPrice = (typeof buyOrder?.average === 'number' && buyOrder.average > 0)
-                                    ? buyOrder.average
-                                    : refPrice;
-                                const execAmount = (typeof buyOrder?.filled === 'number' && buyOrder.filled > 0)
-                                    ? buyOrder.filled
-                                    : formattedAmount;
-
-                                activePositions[symbol] = {
-                                    entryPrice: execPrice,
-                                    amount: execAmount,
-                                    time: Date.now(),
-                                    peakProfitPct: 0
-                                };
-                                lastBuyTimestamp = Date.now();
-                                console.log(`[BUY MARKET OK] Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} @ €${execPrice} | ${setup.reason}`);
-                                lastLog = `Acquistati ~€${(execAmount * execPrice).toFixed(2)} di ${symbol} (Market)`;
-                                await new Promise(resolve => setTimeout(resolve, 5000));
-                                break;
-                            } catch (orderErr) {
-                                console.log(`[ERRORE ORDINE KRAKEN su ${symbol}]:`, orderErr.message);
-                            }
-                        }
-                    } catch (altErr) {
-                        console.log(`[Errore ciclo watchlist]:`, altErr.message);
-                    }
-                }
-            }
-        } catch (err) {
-            console.log("Errore nel ciclo principale:", err.message);
-        }
-
-        await new Promise(resolve => setTimeout(resolve, 20000));
-    }
-}
-
-app.listen(PORT, () => {
-    console.log(`Server Watchlist Rimbalzi + Boost BTC in ascolto sulla porta ${PORT}`);
-    setTimeout(() => {
-        runBotLoop();
-    }, 3000);
-});
