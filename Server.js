@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Opportunità & Profitto avviato: Termometro BTC + Vista Posizioni Aperte + Watchlist completa (10€).";
+let lastLog = "Bot Opportunità & Profitto avviato: Nessun cooldown acquisti + Termometro BTC + Vista Posizioni Aperte + Watchlist completa (10€).";
 let activeWatchlist = [];
 let btcThermometer = {
     temp: 50,
@@ -27,7 +27,6 @@ let btcThermometer = {
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
-let lastBuyTimestamp = 0;
 
 // Escludiamo esplicitamente BTC (XBT) ed ETH (XETH) oltre a EUR e stablecoin
 const excludedAssets = new Set([
@@ -67,10 +66,9 @@ const MIN_BOOK_DEPTH_EUR = 150;
 const MIN_TRACKED_POSITION_EUR = 1.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.002;
 
-// Selezione severa su opportunità reale & spazio di profitto
+// Selezione severa su opportunità reale & spazio di profitto (nessun cooldown tra acquisti)
 const MIN_ENTRY_SCORE = 7.0;
 const MIN_ROOM_TO_RESISTANCE_PCT = 1.35;
-const BUY_COOLDOWN_MS = 5 * 60 * 1000;
 const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
 
 function renderOpenPositionsHtml() {
@@ -128,10 +126,10 @@ app.get('/', (req, res) => {
         <html>
             <head><title>Cryptobot39 - Termometro BTC & Posizioni</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Termometro BTC + Posizioni Aperte) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Termometro BTC + Posizioni Aperte + Compra Subito) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
                 <p><b>${btcThermometer.label}</b></p>
-                <p><b>Filtro Ingresso:</b> Score >= ${MIN_ENTRY_SCORE} | Spazio Res >= +${MIN_ROOM_TO_RESISTANCE_PCT}% | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <p><b>Filtro Ingresso:</b> Score >= ${MIN_ENTRY_SCORE} | Spazio Res >= +${MIN_ROOM_TO_RESISTANCE_PCT}% | <b>Cooldown Acquisti:</b> Nessuno | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
                 <h3>Posizioni Già Aperte (>= €${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
                 <p style="margin-top:16px;"><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
@@ -413,361 +411,4 @@ async function checkBitcoinThermometer() {
         const twoGreen5m = last5m[4] > last5m[1] && prev5m[4] > prev5m[1];
 
         let temp = 50;
-        if (chg15mPct >= 0.40) temp += 14;
-        else if (chg15mPct >= 0.15) temp += 8;
-        else if (chg15mPct <= -0.40) temp -= 18;
-        else if (chg15mPct <= -0.15) temp -= 9;
-
-        if (chg30mPct >= 0.60) temp += 10;
-        else if (chg30mPct <= -0.60) temp -= 14;
-
-        if (ema9_5m && ema21_5m) {
-            if (price > ema9_5m && ema9_5m > ema21_5m) temp += 10;
-            else if (price < ema9_5m && ema9_5m < ema21_5m) temp -= 14;
-        }
-        if (ema9_15m) temp += price >= ema9_15m ? 5 : -6;
-        if (sar5m) temp += sar5m.isLong ? 6 : -8;
-        if (rsi5m >= 58 && rsi5m <= 74) temp += 4;
-        else if (rsi5m <= 36) temp -= 8;
-
-        if (twoGreen5m) temp += 4;
-        if (twoRed5m) temp -= 6;
-
-        temp = Math.max(0, Math.min(100, Math.round(temp)));
-
-        const hotMomentum = temp >= 62 || chg15mPct >= 0.15;
-        const coolingDown = temp <= 35 || twoRed5m;
-
-        let stato = "NEUTRO";
-        if (temp >= 65) stato = "CALDO / IN SPINTA";
-        else if (temp >= 55) stato = "TIEPIDO / POSITIVO";
-        else if (temp <= 35) stato = "FREDDO / IN CALO";
-        else if (temp <= 45) stato = "DEBOLE";
-
-        const label = `Termometro BTC: ${temp}/100 (${stato} | 15m ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}%)`;
-
-        return {
-            temp,
-            hotMomentum,
-            coolingDown,
-            chg15mPct,
-            chg30mPct,
-            label
-        };
-    } catch (e) {
-        return { temp: 50, hotMomentum: false, coolingDown: false, chg15mPct: 0, label: "Termometro BTC: 50/100 (ND)" };
-    }
-}
-
-// ================= VALUTAZIONE SETUP TECNICO (OPPORTUNITÀ REALE & SPAZIO DI PROFITTO) =================
-
-function evaluateAssetOpportunity(ohlcv5m, ohlcv15m, ohlcv30m, btcThermo) {
-    if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25 || !ohlcv30m || ohlcv30m.length < 20) {
-        return { valid: false, score: 0, reason: "Dati insufficienti" };
-    }
-
-    const closes5m = ohlcv5m.map(c => c[4]);
-    const lows5m = ohlcv5m.map(c => c[3]);
-    const highs5m = ohlcv5m.map(c => c[2]);
-    const vols5m = ohlcv5m.map(c => c[5]);
-
-    const closes15m = ohlcv15m.map(c => c[4]);
-    const lows15m = ohlcv15m.map(c => c[3]);
-    const highs15m = ohlcv15m.map(c => c[2]);
-
-    const lows30m = ohlcv30m.map(c => c[3]);
-    const highs30m = ohlcv30m.map(c => c[2]);
-
-    const currentPrice = closes5m[closes5m.length - 1];
-    const prevClose5m = closes5m[closes5m.length - 2];
-    const last5m = ohlcv5m[ohlcv5m.length - 1];
-    const isRebounding5m = currentPrice >= prevClose5m && last5m[4] >= last5m[1] * 0.998;
-
-    const fib5m = evaluateFibonacciZone(ohlcv5m, currentPrice);
-    const fib15m = evaluateFibonacciZone(ohlcv15m, currentPrice);
-    if (!fib5m.ok && !fib15m.ok) {
-        return { valid: false, score: -1, reason: "Fibonacci rotto su 5m e 15m" };
-    }
-
-    const ema9_5m = calculateEMA(closes5m, 9);
-    const ema21_5m = calculateEMA(closes5m, 21);
-    const sma50_15m = calculateSMA(closes15m, 50) || calculateSMA(closes15m, 20);
-    const maCross5m = evaluateMovingAverageCross(closes5m);
-    const maCross15m = evaluateMovingAverageCross(closes15m);
-
-    const bb5m = calculateBollingerBands(closes5m, 20, 2);
-    const bb15m = calculateBollingerBands(closes15m, 20, 2);
-
-    const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
-    const sar15m = calculateParabolicSAR(ohlcv15m, 0.02, 0.2);
-
-    const rsi5m = calculateRSI(closes5m, 14);
-    const rsi15m = calculateRSI(closes15m, 14);
-
-    if (rsi5m >= RSI_OVERBOUGHT_BLOCK_5M || rsi15m >= RSI_OVERBOUGHT_BLOCK_15M) {
-        return {
-            valid: false,
-            score: 0,
-            reason: `Ipercomprato (RSI5m ${rsi5m.toFixed(0)}, RSI15m ${rsi15m.toFixed(0)})`
-        };
-    }
-
-    const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
-    const volCtx = interpretVolume(last5m, ohlcv5m[ohlcv5m.length - 2], avgVol5m);
-    if (volCtx.toxic) {
-        return { valid: false, score: -2, reason: volCtx.label };
-    }
-
-    const sup5m = Math.min(...lows5m.slice(-16, -1));
-    const sup15m = Math.min(...lows15m.slice(-16, -1));
-    const sup30m = Math.min(...lows30m.slice(-16, -1));
-
-    const res5m = Math.max(...highs5m.slice(-12, -1));
-    const res15m = Math.max(...highs15m.slice(-12, -1));
-    const res30m = Math.max(...highs30m.slice(-12));
-
-    const room5m = res5m > currentPrice ? ((res5m - currentPrice) / currentPrice) * 100 : 999;
-    const room15m = res15m > currentPrice ? ((res15m - currentPrice) / currentPrice) * 100 : 999;
-    const room30m = res30m > currentPrice ? ((res30m - currentPrice) / currentPrice) * 100 : 999;
-    const nearestResPct = Math.min(room5m, room15m, room30m);
-
-    if (nearestResPct < MIN_ROOM_TO_RESISTANCE_PCT) {
-        return {
-            valid: false,
-            score: 0,
-            reason: `Spazio profitto scarso (res a +${nearestResPct.toFixed(2)}% < +${MIN_ROOM_TO_RESISTANCE_PCT}%)`
-        };
-    }
-
-    let score = 0;
-    const reasons = [];
-
-    if (btcThermo && btcThermo.hotMomentum) {
-        score += 0.85;
-        reasons.push(`Boost BTC ${btcThermo.temp}/100`);
-    }
-
-    score += fib5m.score + (fib15m.score * 0.6);
-    reasons.push(fib5m.zone);
-
-    if (maCross5m.crossBullish || maCross15m.crossBullish) {
-        score += 2.0;
-        reasons.push(maCross5m.crossBullish ? maCross5m.label : maCross15m.label);
-    } else if (maCross5m.aboveAfterCross || (ema9_5m && ema21_5m && currentPrice >= ema9_5m && ema9_5m >= ema21_5m * 0.998)) {
-        score += 1.25;
-        reasons.push("EMA9>21");
-    }
-    if (sma50_15m && currentPrice >= sma50_15m * 0.996) {
-        score += 0.75;
-        reasons.push("Sopra MA15m");
-    }
-
-    if (bb5m && currentPrice <= bb5m.middle && currentPrice >= bb5m.lower * 0.995 && isRebounding5m) {
-        score += 1.4;
-        reasons.push("Rimbalzo BB bassa/media 5m");
-    } else if (bb5m && currentPrice > bb5m.middle && currentPrice < bb5m.upper && currentPrice >= prevClose5m) {
-        score += 0.75;
-        reasons.push("BB 5m spinta");
-    }
-    if (bb15m && currentPrice >= bb15m.lower * 0.995 && currentPrice <= bb15m.upper) {
-        score += 0.5;
-        reasons.push("BB 15m OK");
-    }
-
-    if (sar5m && sar5m.isLong) {
-        score += sar5m.flippedNow ? 1.5 : 1.0;
-        reasons.push(sar5m.flippedNow ? "SAR5m GIRATO LONG" : "SAR5m sotto");
-    } else if (sar5m && !sar5m.isLong) {
-        score -= 0.75;
-        reasons.push("SAR5m sopra");
-    }
-    if (sar15m && sar15m.isLong) {
-        score += 0.75;
-        reasons.push("SAR15m sotto");
-    }
-
-    if (rsi5m <= RSI_OVERSOLD_STRONG) {
-        if (isRebounding5m) {
-            score += 2.2;
-            reasons.push(`RIMBALZO IPERVENDUTO RSI5m ${rsi5m.toFixed(0)}`);
-        } else {
-            score -= 0.5;
-            reasons.push(`Ipervenduto in calo RSI5m ${rsi5m.toFixed(0)}`);
-        }
-    } else if (rsi5m <= RSI_OVERSOLD_SOFT) {
-        if (isRebounding5m) {
-            score += 1.5;
-            reasons.push(`Rimbalzo zona bassa RSI5m ${rsi5m.toFixed(0)}`);
-        } else {
-            score += 0.3;
-            reasons.push(`Zona bassa RSI5m ${rsi5m.toFixed(0)}`);
-        }
-    } else if (rsi5m > RSI_OVERSOLD_SOFT && rsi5m < RSI_OVERBOUGHT_WARN) {
-        score += 1.0;
-        reasons.push(`RSI5m ${rsi5m.toFixed(0)}`);
-    } else if (rsi5m >= RSI_OVERBOUGHT_WARN) {
-        score -= 2.2;
-        reasons.push(`Quasi ipercomprato RSI5m ${rsi5m.toFixed(0)}`);
-    }
-
-    if (rsi15m <= RSI_OVERSOLD_SOFT && isRebounding5m) {
-        score += 0.6;
-        reasons.push(`RSI15m rimbalzo ${rsi15m.toFixed(0)}`);
-    } else if (rsi15m >= 66) {
-        score -= 1.2;
-        reasons.push(`RSI15m alto ${rsi15m.toFixed(0)}`);
-    }
-
-    if (bb5m && currentPrice > bb5m.upper && rsi5m >= RSI_OVERBOUGHT_WARN) {
-        score -= 1.5;
-        reasons.push("Sopra BB alta in eccesso");
-    }
-
-    score += volCtx.scoreDelta;
-    reasons.push(volCtx.label);
-
-    const nearSupport =
-        (sup5m > 0 && ((currentPrice - sup5m) / sup5m) * 100 <= 1.0) ||
-        (sup15m > 0 && ((currentPrice - sup15m) / sup15m) * 100 <= 1.35) ||
-        (sup30m > 0 && ((currentPrice - sup30m) / sup30m) * 100 <= 1.65);
-
-    if (nearSupport) {
-        score += 1.0;
-        reasons.push("Su supporto");
-    }
-
-    if (nearestResPct >= FIXED_TP_GROSS_PCT) {
-        score += 0.75;
-        reasons.push(`Spazio ampia res +${nearestResPct.toFixed(1)}%`);
-    }
-
-    const valid = isRebounding5m && score >= MIN_ENTRY_SCORE;
-    return {
-        valid,
-        score,
-        reason: reasons.join(" + ")
-    };
-}
-
-// ================= ORDER BOOK =================
-
-async function evaluateOrderBookForExecution(symbol, side = 'buy') {
-    try {
-        const book = await exchange.fetchOrderBook(symbol, 15);
-        const bids = Array.isArray(book?.bids) ? book.bids : [];
-        const asks = Array.isArray(book?.asks) ? book.asks : [];
-
-        if (bids.length === 0 || asks.length === 0) {
-            return { ok: false, reason: "Book vuoto" };
-        }
-
-        const bestBid = bids[0][0];
-        const bestAsk = asks[0][0];
-        if (!bestBid || !bestAsk || bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid) {
-            return { ok: false, reason: "Prezzi bid/ask non validi" };
-        }
-
-        const spreadPct = ((bestAsk - bestBid) / ((bestBid + bestAsk) / 2)) * 100;
-        if (spreadPct > MAX_ALLOWED_SPREAD_PCT) {
-            return { ok: false, bestBid, bestAsk, spreadPct, reason: `Spread largo (${spreadPct.toFixed(2)}% > ${MAX_ALLOWED_SPREAD_PCT}%)` };
-        }
-
-        const levelsToCheck = side === 'buy' ? asks.slice(0, 10) : bids.slice(0, 10);
-        let depthEur = 0;
-        for (const lvl of levelsToCheck) {
-            if (typeof lvl[0] === 'number' && typeof lvl[1] === 'number' && lvl[0] > 0 && lvl[1] > 0) {
-                depthEur += lvl[0] * lvl[1];
-            }
-        }
-
-        if (depthEur < MIN_BOOK_DEPTH_EUR) {
-            return { ok: false, bestBid, bestAsk, spreadPct, depthEur, reason: `Profondità bassa (€${depthEur.toFixed(0)} < €${MIN_BOOK_DEPTH_EUR})` };
-        }
-
-        return { ok: true, bestBid, bestAsk, spreadPct, depthEur, reason: `Book OK (spread ${spreadPct.toFixed(2)}%, prof €${depthEur.toFixed(0)})` };
-    } catch (e) {
-        return { ok: false, reason: `Errore book: ${e.message}` };
-    }
-}
-
-// ================= CICLO PRINCIPALE =================
-
-async function runBotLoop() {
-    while (true) {
-        try {
-            if (botRunning) {
-                const now = new Date().toLocaleString();
-                await exchange.loadMarkets();
-
-                activeWatchlist = customWatchlistSymbols.filter(sym => {
-                    const base = sym.split('/')[0];
-                    return !isExcludedAsset(base) && exchange.markets[sym] && exchange.markets[sym].active;
-                });
-
-                btcThermometer = await checkBitcoinThermometer();
-
-                const balance = await exchange.fetchBalance();
-                const eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
-                console.log(`[${now}] Saldo EUR: €${eurBalance.toFixed(2)} | Watchlist: ${activeWatchlist.length} coppie | ${btcThermometer.label}`);
-
-                const totalBalances = balance.total || {};
-
-                // Filtra solo asset NON esclusi (esclude sempre BTC e ETH)
-                const assetKeys = Object.keys(totalBalances).filter(rawCurrency => {
-                    if (isExcludedAsset(rawCurrency)) return false;
-                    const amt = totalBalances[rawCurrency] || 0;
-                    if (amt <= MIN_COIN_AMOUNT_FLOOR) return false;
-                    return !isExcludedAsset(normalizeAssetCode(rawCurrency));
-                });
-
-                // 1. GESTIONE E VISTA POSIZIONI GIÀ APERTE (ORDINI IMMEDIATI A MERCATO, ESCLUSI BTC E ETH)
-                const trackedSymbolsSet = new Set();
-                const openSummaryList = [];
-
-                for (const rawCurrency of assetKeys) {
-                    const cleanCurrency = normalizeAssetCode(rawCurrency);
-                    if (isExcludedAsset(cleanCurrency)) continue;
-
-                    let symbol = `${cleanCurrency}/EUR`;
-                    if (!exchange.markets[symbol]) {
-                        symbol = `${rawCurrency}/EUR`;
-                        if (!exchange.markets[symbol]) continue;
-                    }
-                    if (symbol === 'BTC/EUR' || symbol === 'XBT/EUR' || symbol === 'ETH/EUR' || symbol === 'XETH/EUR') {
-                        continue;
-                    }
-
-                    try {
-                        const totalAmt = totalBalances[rawCurrency] || 0;
-                        const freeCoinAmount = balance.free[rawCurrency] || balance.free[cleanCurrency] || balance.free[`X${cleanCurrency}`] || balance.free[`Z${cleanCurrency}`] || 0;
-
-                        const ticker = await exchange.fetchTicker(symbol);
-                        const currentPrice = ticker.last;
-
-                        if (!isMeaningfulHolding(totalAmt, currentPrice) || !isMeaningfulHolding(freeCoinAmount, currentPrice)) {
-                            if (activePositions[symbol]) delete activePositions[symbol];
-                            continue;
-                        }
-
-                        trackedSymbolsSet.add(symbol);
-
-                        let entryPrice = currentPrice;
-                        let entryTime = Date.now();
-                        let peakProfitPct = 0;
-
-                        if (activePositions[symbol] && activePositions[symbol].entryPrice) {
-                            entryPrice = activePositions[symbol].entryPrice;
-                            entryTime = activePositions[symbol].time || Date.now();
-                            peakProfitPct = activePositions[symbol].peakProfitPct || 0;
-                        } else {
-                            try {
-                                const myTrades = await exchange.fetchMyTrades(symbol, undefined, 10);
-                                const lastBuy = myTrades.reverse().find(t => t.side === 'buy');
-                                if (lastBuy && lastBuy.price) {
-                                    entryPrice = lastBuy.price;
-                                    entryTime = lastBuy.timestamp || Date.now();
-                                }
-                            } catch (e) {}
-                        }
-
-                        const profitPercentage = ((currentPrice - entryPrice) / entryPrice) * 100;
+        if (chg15mPct >= 0
