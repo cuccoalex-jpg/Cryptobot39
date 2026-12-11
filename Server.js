@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Opportunità & Profitto avviato: Nessun cooldown acquisti + Termometro BTC + Vista Posizioni Aperte + Watchlist completa (10€).";
+let lastLog = "Bot Opportunità & Profitto avviato: Uscita dinamica (forza vs esaurimento) + Termometro BTC + Nessun cooldown acquisti.";
 let activeWatchlist = [];
 let btcThermometer = {
     temp: 50,
@@ -43,12 +43,13 @@ const customWatchlistSymbols = [
     'UNI/EUR', 'ENA/EUR'
 ];
 
-// Parametri Operativi (apertura illimitata fino a TP, trailing o Stop Loss / Fast Cut)
+// Parametri Operativi (uscita dinamica sopra soglia utile + TP tetto + Stop Loss / Fast Cut)
 const ORDER_SIZE_EUR = 10;
-const FIXED_TP_GROSS_PCT = 1.70;
-const TRAILING_ARM_GROSS_PCT = 1.15;
-const TRAILING_FLOOR_GROSS_PCT = 0.65;
-const TRAILING_PULLBACK_PCT = 0.35;
+const MIN_PROFIT_TAKE_PCT = 1.35;      // Soglia minima da cui valuta: incassare subito o lasciar correre
+const FIXED_TP_GROSS_PCT = 1.85;       // Tetto massimo di incasso automatico
+const TRAILING_ARM_GROSS_PCT = 1.25;   // Attivazione trailing dinamico
+const TRAILING_FLOOR_GROSS_PCT = 0.85; // Pavimento protettivo quando armato
+const TRAILING_PULLBACK_PCT = 0.30;    // Ritracciamento ammesso dal picco
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
 
 // Soglie Ipervenduto (sfruttato sul rimbalzo) / Ipercomprato (evitato sulle punte)
@@ -87,6 +88,7 @@ function renderOpenPositionsHtml() {
         const peakPct = typeof pos.peakProfitPct === 'number' ? pos.peakProfitPct : 0;
         const mins = pos.time ? Math.floor((Date.now() - pos.time) / 60000) : 0;
         const pnlColor = pnlPct >= 0 ? '#4ade80' : '#f87171';
+        const modeLabel = pos.exitDecision || 'MONITORAGGIO';
 
         return `
             <tr>
@@ -97,6 +99,7 @@ function renderOpenPositionsHtml() {
                 <td style="padding:8px;border-bottom:1px solid #333;">€${valEur.toFixed(2)}</td>
                 <td style="padding:8px;border-bottom:1px solid #333;color:${pnlColor};"><b>${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%</b></td>
                 <td style="padding:8px;border-bottom:1px solid #333;">+${peakPct.toFixed(2)}%</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">${modeLabel}</td>
                 <td style="padding:8px;border-bottom:1px solid #333;">${mins}m</td>
             </tr>
         `;
@@ -113,6 +116,7 @@ function renderOpenPositionsHtml() {
                     <th style="padding:8px;">Valore €</th>
                     <th style="padding:8px;">PnL %</th>
                     <th style="padding:8px;">Picco %</th>
+                    <th style="padding:8px;">Stato Uscita</th>
                     <th style="padding:8px;">Aperta</th>
                 </tr>
             </thead>
@@ -124,12 +128,12 @@ function renderOpenPositionsHtml() {
 app.get('/', (req, res) => {
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Termometro BTC & Posizioni</title></head>
+            <head><title>Cryptobot39 - Uscita Dinamica & Termometro BTC</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Termometro BTC + Posizioni Aperte + Compra Subito) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Uscita Dinamica + Termometro BTC + Posizioni Aperte) - Stato: ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
                 <p><b>${btcThermometer.label}</b></p>
-                <p><b>Filtro Ingresso:</b> Score >= ${MIN_ENTRY_SCORE} | Spazio Res >= +${MIN_ROOM_TO_RESISTANCE_PCT}% | <b>Cooldown Acquisti:</b> Nessuno | <b>TP Lordo:</b> +${FIXED_TP_GROSS_PCT}% | <b>Stop:</b> ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <p><b>Uscita Dinamica:</b> Valuta da +${MIN_PROFIT_TAKE_PCT}% (incassa se perde forza, corre se ha spinta) | Tetto TP: +${FIXED_TP_GROSS_PCT}% | Stop: ${STOP_LOSS_FAST_CUT_PCT}%</p>
                 <h3>Posizioni Già Aperte (>= €${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
                 <p style="margin-top:16px;"><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
@@ -345,7 +349,7 @@ function evaluateFibonacciZone(ohlcv, currentPrice) {
 
 function interpretVolume(lastCandle, prevCandle, avgVol) {
     if (!lastCandle || !avgVol || avgVol <= 0) {
-        return { label: "VOL_ND", scoreDelta: 0, toxic: false };
+        return { label: "VOL_ND", scoreDelta: 0, toxic: false, ratio: 1, isGreen: true, highWick: false };
     }
     const open = lastCandle[1];
     const high = lastCandle[2];
@@ -357,20 +361,195 @@ function interpretVolume(lastCandle, prevCandle, avgVol) {
     const isGreen = close >= open;
     const range = Math.max(high - low, 1e-12);
     const upperWickRatio = (high - Math.max(open, close)) / range;
+    const highWick = upperWickRatio >= 0.45 && ratio >= 1.3;
 
     if (!isGreen && ratio >= 1.2 && close < (prevCandle ? prevCandle[4] : open)) {
-        return { label: `SCARICO_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -1.5, toxic: true };
+        return { label: `SCARICO_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -1.5, toxic: true, ratio, isGreen, highWick };
     }
     if (ratio >= 2.2 && upperWickRatio >= 0.45) {
-        return { label: `WICK_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -0.75, toxic: false };
+        return { label: `WICK_VOL(${ratio.toFixed(1)}x)`, scoreDelta: -0.75, toxic: false, ratio, isGreen, highWick };
     }
     if (isGreen && ratio >= 1.15) {
-        return { label: `SPINTA_VOL(${ratio.toFixed(1)}x)`, scoreDelta: 1.0, toxic: false };
+        return { label: `SPINTA_VOL(${ratio.toFixed(1)}x)`, scoreDelta: 1.0, toxic: false, ratio, isGreen, highWick };
     }
     if (ratio < 0.75 && isGreen) {
-        return { label: `BASSO_ORDINATO(${ratio.toFixed(1)}x)`, scoreDelta: 0.25, toxic: false };
+        return { label: `BASSO_ORDINATO(${ratio.toFixed(1)}x)`, scoreDelta: 0.25, toxic: false, ratio, isGreen, highWick };
     }
-    return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false };
+    return { label: `VOL(${ratio.toFixed(1)}x)`, scoreDelta: isGreen ? 0.4 : -0.2, toxic: false, ratio, isGreen, highWick };
+}
+
+// ================= VALUTAZIONE DINAMICA: INCASSARE SUBITO O LASCIAR CORRERE =================
+
+async function evaluateDynamicExit(symbol, profitPercentage, peakProfitPct, currentPrice, btcThermo) {
+    if (profitPercentage <= STOP_LOSS_FAST_CUT_PCT) {
+        return {
+            shouldClose: true,
+            statusLabel: `STOP LOSS (${profitPercentage.toFixed(2)}%)`,
+            reason: `STOP LOSS / FAST CUT (${STOP_LOSS_FAST_CUT_PCT}%)`,
+            isEmergency: true
+        };
+    }
+
+    if (profitPercentage >= FIXED_TP_GROSS_PCT) {
+        return {
+            shouldClose: true,
+            statusLabel: `TP TETTO (+${FIXED_TP_GROSS_PCT}%)`,
+            reason: `TP TETTO RAGGIUNTO (+${FIXED_TP_GROSS_PCT}%)`,
+            isEmergency: false
+        };
+    }
+
+    // Arma il trailing stop dinamico appena supera la soglia di attivazione
+    if (peakProfitPct >= TRAILING_ARM_GROSS_PCT) {
+        const trailingStopLevel = Math.max(TRAILING_FLOOR_GROSS_PCT, peakProfitPct - TRAILING_PULLBACK_PCT);
+        if (profitPercentage <= trailingStopLevel) {
+            return {
+                shouldClose: true,
+                statusLabel: `TRAILING (+${profitPercentage.toFixed(2)}%)`,
+                reason: `TRAILING DINAMICO (picco +${peakProfitPct.toFixed(2)}%, soglia +${trailingStopLevel.toFixed(2)}%)`,
+                isEmergency: false
+            };
+        }
+    }
+
+    // Sotto la soglia minima di guadagno utile non incassa per stanchezza, attende che ci arrivi
+    if (profitPercentage < MIN_PROFIT_TAKE_PCT) {
+        return {
+            shouldClose: false,
+            statusLabel: `IN ATTESA SOGLIA (+${MIN_PROFIT_TAKE_PCT}%)`,
+            reason: null,
+            isEmergency: false
+        };
+    }
+
+    // Sopra MIN_PROFIT_TAKE_PCT: legge i grafici 5m/15m per capire se c'è ancora forza o se sta perdendo spinta
+    try {
+        const [ohlcv5m, ohlcv15m] = await Promise.all([
+            exchange.fetchOHLCV(symbol, '5m', undefined, 30),
+            exchange.fetchOHLCV(symbol, '15m', undefined, 25)
+        ]);
+
+        if (!ohlcv5m || ohlcv5m.length < 22 || !ohlcv15m || ohlcv15m.length < 22) {
+            return {
+                shouldClose: false,
+                statusLabel: `CORRE (+${profitPercentage.toFixed(2)}%)`,
+                reason: null,
+                isEmergency: false
+            };
+        }
+
+        const closes5m = ohlcv5m.map(c => c[4]);
+        const highs5m = ohlcv5m.map(c => c[2]);
+        const vols5m = ohlcv5m.map(c => c[5]);
+        const closes15m = ohlcv15m.map(c => c[4]);
+        const highs15m = ohlcv15m.map(c => c[2]);
+
+        const ema9_5m = calculateEMA(closes5m, 9);
+        const ema21_5m = calculateEMA(closes5m, 21);
+        const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
+        const bb5m = calculateBollingerBands(closes5m, 20, 2);
+        const rsi5m = calculateRSI(closes5m, 14);
+        const rsi15m = calculateRSI(closes15m, 14);
+
+        const last5m = ohlcv5m[ohlcv5m.length - 1];
+        const prev5m = ohlcv5m[ohlcv5m.length - 2];
+        const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
+        const volCtx = interpretVolume(last5m, prev5m, avgVol5m);
+
+        const res5m = Math.max(...highs5m.slice(-10, -1));
+        const res15m = Math.max(...highs15m.slice(-10, -1));
+        const nearestResPct = Math.min(
+            res5m > currentPrice ? ((res5m - currentPrice) / currentPrice) * 100 : 999,
+            res15m > currentPrice ? ((res15m - currentPrice) / currentPrice) * 100 : 999
+        );
+
+        let strengthPoints = 0;
+        let exhaustionPoints = 0;
+        const exhaustionReasons = [];
+
+        if (ema9_5m && ema21_5m && currentPrice >= ema9_5m && ema9_5m >= ema21_5m) {
+            strengthPoints += 2;
+        } else if (ema9_5m && currentPrice < ema9_5m) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push("sotto EMA9 5m");
+        }
+
+        if (sar5m && sar5m.isLong) {
+            strengthPoints += 2;
+        } else if (sar5m && !sar5m.isLong) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push("SAR5m girato");
+        }
+
+        if (rsi5m >= 48 && rsi5m < 66) {
+            strengthPoints += 1;
+        } else if (rsi5m >= 68 || rsi15m >= 70) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push(`RSI tirato (${rsi5m.toFixed(0)}/${rsi15m.toFixed(0)})`);
+        }
+
+        if (volCtx.isGreen && volCtx.ratio >= 1.0 && !volCtx.toxic) {
+            strengthPoints += 1;
+        } else if (volCtx.toxic || (!volCtx.isGreen && volCtx.ratio >= 1.1) || volCtx.highWick) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push(volCtx.label);
+        }
+
+        if (bb5m && currentPrice >= bb5m.upper && rsi5m >= 64) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push("respinta BB alta");
+        }
+
+        if (nearestResPct < 0.45) {
+            exhaustionPoints += 2;
+            exhaustionReasons.push(`res vicina (+${nearestResPct.toFixed(2)}%)`);
+        } else if (nearestResPct >= 1.10) {
+            strengthPoints += 1;
+        }
+
+        if (btcThermo && btcThermo.coolingDown) {
+            exhaustionPoints += 1;
+            exhaustionReasons.push("BTC in raffreddamento");
+        } else if (btcThermo && btcThermo.hotMomentum) {
+            strengthPoints += 1;
+        }
+
+        // Se c'è ancora forza netta e non siamo in esaurimento evidente, lascia correre verso il TP tetto o il trailing
+        const hasStrongMomentum = strengthPoints >= exhaustionPoints + 2 && exhaustionPoints <= 1;
+        if (hasStrongMomentum) {
+            return {
+                shouldClose: false,
+                statusLabel: `FORZA ATTIVA (+${profitPercentage.toFixed(2)}%)`,
+                reason: null,
+                isEmergency: false
+            };
+        }
+
+        // Se la spinta cala o incontra resistenza/eccesso sopra la soglia minima, incassa subito
+        if (exhaustionPoints >= 2 || !hasStrongMomentum) {
+            const detail = exhaustionReasons.length > 0 ? exhaustionReasons.join(", ") : "spinta in calo";
+            return {
+                shouldClose: true,
+                statusLabel: `INCASSO DINAMICO (+${profitPercentage.toFixed(2)}%)`,
+                reason: `INCASSO DINAMICO sopra soglia (+${profitPercentage.toFixed(2)}%): ${detail}`,
+                isEmergency: false
+            };
+        }
+
+        return {
+            shouldClose: false,
+            statusLabel: `CORRE (+${profitPercentage.toFixed(2)}%)`,
+            reason: null,
+            isEmergency: false
+        };
+    } catch (e) {
+        return {
+            shouldClose: false,
+            statusLabel: `CORRE (+${profitPercentage.toFixed(2)}%)`,
+            reason: null,
+            isEmergency: false
+        };
+    }
 }
 
 // ================= TERMOMETRO BTC (COME UN TEMPO + BOOST SPINTA) =================
@@ -710,7 +889,6 @@ async function runBotLoop() {
 
                 const totalBalances = balance.total || {};
 
-                // Filtra solo asset NON esclusi (esclude sempre BTC e ETH)
                 const assetKeys = Object.keys(totalBalances).filter(rawCurrency => {
                     if (isExcludedAsset(rawCurrency)) return false;
                     const amt = totalBalances[rawCurrency] || 0;
@@ -718,7 +896,6 @@ async function runBotLoop() {
                     return !isExcludedAsset(normalizeAssetCode(rawCurrency));
                 });
 
-                // 1. GESTIONE E VISTA POSIZIONI GIÀ APERTE (ORDINI IMMEDIATI A MERCATO, ESCLUSI BTC E ETH)
                 const trackedSymbolsSet = new Set();
                 const openSummaryList = [];
 
@@ -773,51 +950,39 @@ async function runBotLoop() {
                             peakProfitPct = profitPercentage;
                         }
 
+                        const exitEval = await evaluateDynamicExit(symbol, profitPercentage, peakProfitPct, currentPrice, btcThermometer);
+
                         activePositions[symbol] = {
                             entryPrice,
                             currentPrice,
                             amount: freeCoinAmount,
                             pnlPct: profitPercentage,
                             peakProfitPct,
+                            exitDecision: exitEval.statusLabel,
                             time: entryTime
                         };
 
                         const posEur = freeCoinAmount * currentPrice;
                         const minutesOpen = (Date.now() - entryTime) / (1000 * 60);
-                        openSummaryList.push(`${symbol} (€${posEur.toFixed(2)}, ${profitPercentage >= 0 ? '+' : ''}${profitPercentage.toFixed(2)}%)`);
+                        openSummaryList.push(`${symbol} (€${posEur.toFixed(2)}, ${profitPercentage >= 0 ? '+' : ''}${profitPercentage.toFixed(2)}%, ${exitEval.statusLabel})`);
 
-                        let isTrailingHit = false;
-                        if (peakProfitPct >= TRAILING_ARM_GROSS_PCT) {
-                            const trailingStopLevel = Math.max(TRAILING_FLOOR_GROSS_PCT, peakProfitPct - TRAILING_PULLBACK_PCT);
-                            if (profitPercentage <= trailingStopLevel) {
-                                isTrailingHit = true;
-                            }
-                        }
+                        console.log(`[Posizione Aperta] ${symbol} | Qta: ${freeCoinAmount} | Carico: €${entryPrice.toFixed(6)} | Attuale: €${currentPrice.toFixed(6)} | Valore: €${posEur.toFixed(2)} | PnL: ${profitPercentage >= 0 ? '+' : ''}${profitPercentage.toFixed(2)}% | Picco: +${peakProfitPct.toFixed(2)}% | Stato: ${exitEval.statusLabel} | Aperta: ${minutesOpen.toFixed(0)}m`);
 
-                        const isTpHit = profitPercentage >= FIXED_TP_GROSS_PCT;
-                        const isStopLossHit = profitPercentage <= STOP_LOSS_FAST_CUT_PCT;
-
-                        console.log(`[Posizione Aperta] ${symbol} | Qta: ${freeCoinAmount} | Carico: €${entryPrice.toFixed(6)} | Attuale: €${currentPrice.toFixed(6)} | Valore: €${posEur.toFixed(2)} | PnL: ${profitPercentage >= 0 ? '+' : ''}${profitPercentage.toFixed(2)}% | Picco: +${peakProfitPct.toFixed(2)}% | Aperta: ${minutesOpen.toFixed(0)}m`);
-
-                        if (isTpHit || isTrailingHit || isStopLossHit) {
-                            let reasonType = `TP LORDO (+${FIXED_TP_GROSS_PCT}%)`;
-                            if (isStopLossHit) reasonType = `STOP LOSS / FAST CUT (${STOP_LOSS_FAST_CUT_PCT}%)`;
-                            else if (isTrailingHit) reasonType = `TRAILING PROTETTIVO (picco +${peakProfitPct.toFixed(2)}%)`;
-
+                        if (exitEval.shouldClose) {
                             const sellBook = await evaluateOrderBookForExecution(symbol, 'sell');
-                            if (!sellBook.ok && !isStopLossHit) {
+                            if (!sellBook.ok && !exitEval.isEmergency) {
                                 console.log(`[BOOK VENDITA IN ATTESA] ${symbol}: ${sellBook.reason}. Rimando chiusura.`);
                                 continue;
                             }
 
                             const sellAmount = Number(exchange.amountToPrecision(symbol, freeCoinAmount));
-                            console.log(`[VENDITA IMMEDIATA] Chiusura (${reasonType}) su ${symbol} (PnL: ${profitPercentage.toFixed(2)}%)...`);
+                            console.log(`[VENDITA IMMEDIATA] ${exitEval.reason} su ${symbol} (PnL: ${profitPercentage.toFixed(2)}%)...`);
                             const sellRes = await exchange.createMarketSellOrder(symbol, sellAmount > 0 ? sellAmount : freeCoinAmount);
                             console.log(`[VENDITA OK] ${symbol} chiusa! ID:`, sellRes.id);
-                            lastLog = `Chiuso ${symbol} (${reasonType}) - PnL: ${profitPercentage.toFixed(2)}%`;
+                            lastLog = `Chiuso ${symbol} (${exitEval.reason}) - PnL: ${profitPercentage.toFixed(2)}%`;
 
                             delete activePositions[symbol];
-                            if (isStopLossHit) {
+                            if (exitEval.isEmergency) {
                                 stoppedSymbolsCooldown[symbol] = Date.now() + SYMBOL_STOP_COOLDOWN_MS;
                             }
                             await new Promise(resolve => setTimeout(resolve, 3000));
@@ -897,6 +1062,7 @@ async function runBotLoop() {
                                     amount: execAmount,
                                     pnlPct: 0,
                                     peakProfitPct: 0,
+                                    exitDecision: 'IN ATTESA SOGLIA',
                                     time: Date.now()
                                 };
                                 totalBalances[baseCurrency] = (totalBalances[baseCurrency] || 0) + execAmount;
@@ -923,7 +1089,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Opportunità & Profitto + Termometro BTC + Nessun Cooldown in ascolto sulla porta ${PORT}`);
+    console.log(`Server Opportunità & Profitto + Uscita Dinamica + Termometro BTC in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
