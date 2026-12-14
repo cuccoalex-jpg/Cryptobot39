@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Altcoin su BTC avviato: EMA 7/14, saldo EUR dinamico e tolleranza correzioni fisiologiche.";
+let lastLog = "Bot Altcoin su BTC avviato: EMA 7/14, SAR e Fibonacci attivi su BTC e su tutta la watchlist.";
 let activeWatchlist = [];
 let btcState = {
     regime: 'FLAT',
@@ -26,6 +26,7 @@ let btcState = {
     chg5mPct: 0,
     chg15mPct: 0,
     ema7_14Status: 'NEUTRO',
+    fibSummary: 'ND',
     label: "BTC: IN ATTESA ANALISI"
 };
 
@@ -127,9 +128,9 @@ app.get('/', (req, res) => {
     const semaforoColor = btcState.canBuy ? '#4ade80' : '#f87171';
     res.send(`
         <html>
-            <head><title>Cryptobot39 - EMA 7/14 & BTC</title></head>
+            <head><title>Cryptobot39 - EMA 7/14, SAR & Fibonacci</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (EMA 7/14 + Regola BTC + Target Profitto) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (EMA 7/14 + SAR + Fibonacci su Watchlist) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${semaforoColor};"><b>${btcState.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
                 <p><b>Gestione:</b> Acquisti ${btcState.canBuy ? 'ATTIVI' : 'IN ATTESA'} | Soglia Utile: +${MIN_PROFIT_TAKE_PCT}% | TP: +${FIXED_TP_GROSS_PCT}% | Stop: ${STOP_LOSS_FAST_CUT_PCT}% | Riserva EUR: ${MIN_EUR_RESERVE.toFixed(2)}</p>
@@ -286,7 +287,69 @@ function calculateParabolicSAR(ohlcv, step = 0.02, maxStep = 0.2) {
     return { sar, isLong };
 }
 
-// ================= MOTORE REGOLA BTC BILANCIATO =================
+function calculateFibonacciLevels(ohlcv, lookback = 24) {
+    if (!ohlcv || ohlcv.length < 6) return null;
+    const slice = ohlcv.slice(-Math.min(lookback, ohlcv.length));
+    const highs = slice.map(c => c[2]).filter(v => typeof v === 'number' && v > 0);
+    const lows = slice.map(c => c[3]).filter(v => typeof v === 'number' && v > 0);
+    if (highs.length === 0 || lows.length === 0) return null;
+
+    const swingHigh = Math.max(...highs);
+    const swingLow = Math.min(...lows);
+    const diff = swingHigh - swingLow;
+    if (diff <= 0) return null;
+
+    // Ritracciamenti dal massimo verso il minimo (0.382, 0.500, 0.618)
+    const fib0382 = swingHigh - diff * 0.382;
+    const fib0500 = swingHigh - diff * 0.500;
+    const fib0618 = swingHigh - diff * 0.618;
+
+    // Estensioni rialziste sopra il massimo (1.272 e 1.618)
+    const ext1272 = swingLow + diff * 1.272;
+    const ext1618 = swingLow + diff * 1.618;
+
+    const curPrice = slice[slice.length - 1][4];
+
+    // Verifica se il prezzo e vicino a un supporto Fibonacci (entro lo 0.35%)
+    const nearSupport =
+        Math.abs(curPrice - fib0382) / curPrice <= 0.0035 ||
+        Math.abs(curPrice - fib0500) / curPrice <= 0.0035 ||
+        Math.abs(curPrice - fib0618) / curPrice <= 0.0035 ||
+        (curPrice >= fib0618 && curPrice <= swingHigh);
+
+    // Verifica se il prezzo e schiacciato contro una resistenza Fibonacci senza spazio
+    const blockedByExt1272 = curPrice < ext1272 && ((ext1272 - curPrice) / curPrice) * 100 < MIN_ROOM_TO_RESISTANCE_PCT;
+    const blockedByExt1618 = curPrice < ext1618 && ((ext1618 - curPrice) / curPrice) * 100 < MIN_ROOM_TO_RESISTANCE_PCT;
+    const nearResistanceWall = blockedByExt1272 || blockedByExt1618;
+
+    // Spazio percentuale verso il prossimo livello Fibonacci superiore
+    const upperCandidates = [fib0382, swingHigh, ext1272, ext1618].filter(lvl => lvl > curPrice * 1.002);
+    const nextUpper = upperCandidates.length > 0 ? Math.min(...upperCandidates) : null;
+    const fibUpsidePct = nextUpper ? ((nextUpper - curPrice) / curPrice) * 100 : 999;
+
+    let zoneTag = 'FIB_NEUTRO';
+    if (curPrice >= swingHigh) zoneTag = 'FIB_BREAKOUT_HIGH';
+    else if (curPrice >= fib0382) zoneTag = 'FIB_0.382+';
+    else if (curPrice >= fib0500) zoneTag = 'FIB_0.500';
+    else if (curPrice >= fib0618) zoneTag = 'FIB_0.618_GOLD';
+    else zoneTag = 'FIB_SOTTO_0.618';
+
+    return {
+        swingHigh,
+        swingLow,
+        fib0382,
+        fib0500,
+        fib0618,
+        ext1272,
+        ext1618,
+        nearSupport,
+        nearResistanceWall,
+        fibUpsidePct,
+        zoneTag
+    };
+}
+
+// ================= MOTORE REGOLA BTC CON EMA 7/14, SAR & FIBONACCI =================
 
 async function evaluateBitcoinMasterSignal() {
     const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
@@ -300,6 +363,7 @@ async function evaluateBitcoinMasterSignal() {
             chg5mPct: 0,
             chg15mPct: 0,
             ema7_14Status: 'ND',
+            fibSummary: 'ND',
             label: "BTC: coppia non trovata -> IN ATTESA"
         };
     }
@@ -320,6 +384,7 @@ async function evaluateBitcoinMasterSignal() {
                 chg5mPct: 0,
                 chg15mPct: 0,
                 ema7_14Status: 'ND',
+                fibSummary: 'ND',
                 label: "BTC: dati brevi -> IN ATTESA"
             };
         }
@@ -335,12 +400,15 @@ async function evaluateBitcoinMasterSignal() {
         const ema7_5m = calculateEMA(closes5m, 7);
         const cross5m = evaluateEma7_14Cross(closes5m);
         const sar5m = calculateParabolicSAR(btc5m, 0.02, 0.2);
+        const fib5m = calculateFibonacciLevels(btc5m, 24);
+        const fibSummary = fib5m ? fib5m.zoneTag : 'ND';
 
         let temp = 50 + Math.round(chg15mPct * 45) + Math.round(chg5mPct * 60);
         if (cross5m.crossBullish) temp += 10;
         else if (cross5m.isBullish) temp += 6;
         else if (cross5m.crossBearish) temp -= 8;
         else if (cross5m.isBearish) temp -= 5;
+        if (fib5m && fib5m.nearSupport) temp += 4;
         temp = Math.max(0, Math.min(100, temp));
 
         const isBtcDumping =
@@ -369,7 +437,8 @@ async function evaluateBitcoinMasterSignal() {
                 chg5mPct,
                 chg15mPct,
                 ema7_14Status: cross5m.status,
-                label: `BTC SALE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status}) -> COMPRO ALTCOIN`
+                fibSummary,
+                label: `BTC SALE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status} | ${fibSummary}) -> COMPRO ALTCOIN`
             };
         }
 
@@ -383,7 +452,8 @@ async function evaluateBitcoinMasterSignal() {
                 chg5mPct,
                 chg15mPct,
                 ema7_14Status: cross5m.status,
-                label: `BTC IN CALO DECISO (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m) -> CHIUDO POSIZIONI`
+                fibSummary,
+                label: `BTC IN CALO DECISO (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${fibSummary}) -> CHIUDO POSIZIONI`
             };
         }
 
@@ -397,7 +467,8 @@ async function evaluateBitcoinMasterSignal() {
                 chg5mPct,
                 chg15mPct,
                 ema7_14Status: cross5m.status,
-                label: `BTC RALLENTA (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m) -> INCASSO SE IN UTILE`
+                fibSummary,
+                label: `BTC RALLENTA (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${fibSummary}) -> INCASSO SE IN UTILE`
             };
         }
 
@@ -410,7 +481,8 @@ async function evaluateBitcoinMasterSignal() {
             chg5mPct,
             chg15mPct,
             ema7_14Status: cross5m.status,
-            label: `BTC IN RESPIRO (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status}) -> TENGO POSIZIONI`
+            fibSummary,
+            label: `BTC IN RESPIRO (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status} | ${fibSummary}) -> TENGO POSIZIONI`
         };
     } catch (e) {
         return {
@@ -422,12 +494,13 @@ async function evaluateBitcoinMasterSignal() {
             chg5mPct: 0,
             chg15mPct: 0,
             ema7_14Status: 'ERR',
+            fibSummary: 'ERR',
             label: "BTC: errore temporaneo -> IN ATTESA"
         };
     }
 }
 
-// ================= SELEZIONE ALTCOIN CON INCROCIO EMA 7/14 =================
+// ================= SELEZIONE ALTCOIN CON EMA 7/14, SAR & FIBONACCI =================
 
 function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
     if (!ohlcv5m || ohlcv5m.length < 16 || !ohlcv15m || ohlcv15m.length < 16) {
@@ -451,6 +524,8 @@ function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
     const ema7_5m = calculateEMA(closes5m, 7);
     const cross5m = evaluateEma7_14Cross(closes5m);
     const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
+    const fib5m = calculateFibonacciLevels(ohlcv5m, 24);
+    const fib15m = calculateFibonacciLevels(ohlcv15m, 20);
     const rsi5m = calculateRSI(closes5m, 14);
 
     if (rsi5m >= 68) {
@@ -464,6 +539,14 @@ function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
 
     if (!hasEma7_14Momentum) {
         return { valid: false, score: 0, reason: `Nessuna spinta EMA 7/14 (${cross5m.status})` };
+    }
+
+    if (sar5m && !sar5m.isLong && chgAlt5mPct < 0.15) {
+        return { valid: false, score: 0, reason: "SAR 5m ribassista senza spinta" };
+    }
+
+    if (fib5m && fib5m.nearResistanceWall && fib15m && fib15m.nearResistanceWall) {
+        return { valid: false, score: 0, reason: `Muro Fibonacci vicino (${fib5m.zoneTag})` };
     }
 
     const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
@@ -484,14 +567,19 @@ function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
     score += Math.max(0, chgAlt5mPct) * 3.0;
     if (cross5m.crossBullish) score += 3.0;
     else if (cross5m.isBullish) score += 2.0;
-    if (sar5m && sar5m.isLong) score += 1.25;
+    if (sar5m && sar5m.isLong) score += 1.5;
+    if (fib5m && fib5m.nearSupport) score += 1.75;
+    if (fib5m && fib5m.fibUpsidePct >= 1.5) score += 1.0;
     score += Math.min(2.5, volRatio);
     score += Math.min(2.0, nearestResPct);
+
+    const fibTag = fib5m ? `${fib5m.zoneTag} (spazio Fib +${fib5m.fibUpsidePct === 999 ? 'MAX' : fib5m.fibUpsidePct.toFixed(1)}%)` : 'Fib ND';
+    const sarTag = sar5m ? (sar5m.isLong ? 'SAR LONG' : 'SAR SHORT') : 'SAR ND';
 
     return {
         valid: true,
         score,
-        reason: `${cross5m.status} | Spinta ${chgAlt5mPct >= 0 ? '+' : ''}${chgAlt5mPct.toFixed(2)}% | RSI ${rsi5m.toFixed(0)} | Vol ${volRatio.toFixed(1)}x | Spazio +${nearestResPct.toFixed(1)}%`
+        reason: `${cross5m.status} | ${sarTag} | ${fibTag} | Spinta ${chgAlt5mPct >= 0 ? '+' : ''}${chgAlt5mPct.toFixed(2)}% | RSI ${rsi5m.toFixed(0)} | Vol ${volRatio.toFixed(1)}x`
     };
 }
 
@@ -793,7 +881,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server EMA 7/14 + Regola BTC + Target Profitto in ascolto sulla porta ${PORT}`);
+    console.log(`Server EMA 7/14 + SAR + Fibonacci su Watchlist in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
