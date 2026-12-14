@@ -15,8 +15,9 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Scanner Kraken avviato: selezione automatica altcoin EUR, minimi + candela rossa assorbita + volumi + TP dinamico.";
+let lastLog = "Bot Scanner Kraken avviato: screening veloce sulle coppie EUR in movimento + minimi/candela rossa/volumi/Fib.";
 let scannedSymbolsCount = 0;
+let activeMoversCount = 0;
 
 let marketContext = {
     regime: 'LATERALE', // 'FAVOREVOLE' | 'LATERALE' | 'SFAVOREVOLE'
@@ -45,6 +46,11 @@ const MIN_BOOK_DEPTH_EUR = 70;
 const MIN_TRACKED_POSITION_EUR = 1.00;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 const SYMBOL_STOP_COOLDOWN_MS = 20 * 60 * 1000;
+
+// Parametri per selezionare solo chi si muove negli ultimi periodi
+const TOP_MOVERS_TO_ANALYZE = 35;
+const MIN_RECENT_RANGE_PCT = 0.65;      // Escursione minima recente (high-low / low) per considerarla viva
+const MIN_QUOTE_VOLUME_EUR = 1500;      // Volume/controvalore minimo indicativo per evitare coppie morte
 
 function renderOpenPositionsHtml() {
     const entries = Object.entries(activePositions);
@@ -105,12 +111,12 @@ app.get('/', (req, res) => {
 
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Scanner Kraken Minimi & Fib</title></head>
+            <head><title>Cryptobot39 - Scanner Movers Kraken</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Auto-Selezione Kraken + Minimi/Candela Rossa/Volumi/Fib) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Movers EUR Kraken + Minimi/Candela Rossa/Volumi/Fib) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
-                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>TP Dinamico:</b> +${marketContext.dynamicTpPct.toFixed(2)}% | <b>Coppie EUR scansionate:</b> ${scannedSymbolsCount}</p>
+                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>TP Dinamico:</b> +${marketContext.dynamicTpPct.toFixed(2)}% | <b>Movers attivi:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
                 <h3>Posizioni Aperte (>= EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
             </body>
@@ -145,6 +151,38 @@ function isMeaningfulHolding(amount, priceEur) {
     if (!amount || amount <= MIN_COIN_AMOUNT_FLOOR) return false;
     if (priceEur && priceEur > 0) return (amount * priceEur) >= MIN_TRACKED_POSITION_EUR;
     return amount >= 0.01;
+}
+
+// ================= SCREENING VELOCE DELLE COPPIE IN MOVIMENTO =================
+
+function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
+    const movers = [];
+
+    for (const symbol of allEurAltSymbols) {
+        if (stoppedSymbolsCooldown[symbol] && Date.now() < stoppedSymbolsCooldown[symbol]) continue;
+        const t = tickersMap ? tickersMap[symbol] : null;
+        if (!t) continue;
+
+        const last = typeof t.last === 'number' && t.last > 0 ? t.last : null;
+        const high = typeof t.high === 'number' && t.high > 0 ? t.high : last;
+        const low = typeof t.low === 'number' && t.low > 0 ? t.low : last;
+        const pct = typeof t.percentage === 'number' ? Math.abs(t.percentage) : 0;
+
+        let quoteVol = typeof t.quoteVolume === 'number' && t.quoteVolume > 0 ? t.quoteVolume : 0;
+        if (quoteVol <= 0 && typeof t.baseVolume === 'number' && t.baseVolume > 0 && last) {
+            quoteVol = t.baseVolume * last;
+        }
+
+        const rangePct = (high && low && low > 0) ? ((high - low) / low) * 100 : pct;
+        const activityScore = rangePct * 1.4 + pct * 1.2 + Math.min(4, quoteVol / 5000);
+
+        if (quoteVol >= MIN_QUOTE_VOLUME_EUR && (rangePct >= MIN_RECENT_RANGE_PCT || pct >= MIN_RECENT_RANGE_PCT)) {
+            movers.push({ symbol, activityScore, rangePct, quoteVol });
+        }
+    }
+
+    movers.sort((a, b) => b.activityScore - a.activityScore);
+    return movers.slice(0, TOP_MOVERS_TO_ANALYZE).map(m => m.symbol);
 }
 
 // ================= FIBONACCI & CONTESTO MERCATO =================
@@ -278,12 +316,10 @@ function scoreAltcoinSetup(ohlcv5m, ohlcv15m, regime) {
 
     if (!closeP || closeP <= 0) return { valid: false, score: 0, reason: "Prezzo non valido" };
 
-    // 1. Minimi assoluti / zona bassa del range e Fibonacci
     const lows5m = ohlcv5m.map(c => c[3]).filter(v => v > 0);
     const minAbsRecent = Math.min(...lows5m.slice(-24));
     const distFromAbsLowPct = ((closeP - minAbsRecent) / minAbsRecent) * 100;
 
-    // Devo essere vicino al minimo assoluto recente (entro 1.4%) o nella zona bassa di Fibonacci (sotto 0.500 / vicino a 0.618-0.786)
     const isNearAbsoluteLow = distFromAbsLowPct <= 1.40;
     const isInLowFibZone = closeP <= fib.fib0500 * 1.005;
 
@@ -291,9 +327,6 @@ function scoreAltcoinSetup(ohlcv5m, ohlcv15m, regime) {
         return { valid: false, score: 0, reason: "Non sui minimi ne in zona Fib bassa" };
     }
 
-    // 2. "Candela break rossa" che pare abbiano comprato:
-    // candela rossa (close < open) con coda inferiore pronunciata o recupero rispetto al minimo della candela,
-    // oppure candela precedente rossa con forte coda/assorbimento seguita da tenuta
     const isRedCandle = closeP < openP;
     const bodySize = Math.abs(closeP - openP);
     const lowerWick = Math.min(openP, closeP) - lowP;
@@ -311,7 +344,6 @@ function scoreAltcoinSetup(ohlcv5m, ohlcv15m, regime) {
         return { valid: false, score: 0, reason: "Manca candela rossa con assorbimento compratori" };
     }
 
-    // 3. Controllo volumi: volume attuale sopra la media recente
     const vols = ohlcv5m.slice(-10, -1).map(c => c[5] || 0);
     const avgVol = vols.reduce((a, b) => a + b, 0) / Math.max(1, vols.length);
     const volRatio = avgVol > 0 ? (volP || 0) / avgVol : 0;
@@ -320,7 +352,6 @@ function scoreAltcoinSetup(ohlcv5m, ohlcv15m, regime) {
         return { valid: false, score: 0, reason: `Volumi deboli (${volRatio.toFixed(2)}x)` };
     }
 
-    // In mercato laterale richiediamo almeno un po' di spazio verso il massimo del range
     if (regime === 'LATERALE' && fib.upsideToHighPct < 1.35) {
         return { valid: false, score: 0, reason: `Spazio range limitato (+${fib.upsideToHighPct.toFixed(2)}%)` };
     }
@@ -387,7 +418,6 @@ async function runBotLoop() {
                 const now = new Date().toLocaleString();
                 await exchange.loadMarkets();
 
-                // Tutte le coppie spot attive su Kraken quotate in EUR (senza BTC ed ETH)
                 const allEurAltSymbols = Object.keys(exchange.markets).filter(sym => {
                     const m = exchange.markets[sym];
                     if (!m || !m.active || m.spot === false) return false;
@@ -404,7 +434,6 @@ async function runBotLoop() {
 
                 const balance = await exchange.fetchBalance();
                 let eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
-                console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Coppie EUR: ${scannedSymbolsCount} | ${marketContext.label}`);
 
                 // 1. Gestione posizioni aperte
                 const totalBalances = balance.total || {};
@@ -526,7 +555,18 @@ async function runBotLoop() {
                     if (!trackedSet.has(symKey)) delete activePositions[symKey];
                 }
 
-                // 2. Scelta autonoma altcoin da Kraken se il mercato lo consente e c'e liquidita EUR
+                // 2. Screening rapido via fetchTickers per analizzare solo chi si muove
+                let tickersMap = {};
+                try {
+                    tickersMap = await exchange.fetchTickers(allEurAltSymbols);
+                } catch (tErr) {
+                    tickersMap = {};
+                }
+
+                const moversToScan = selectActiveMoversFromTickers(allEurAltSymbols, tickersMap);
+                activeMoversCount = moversToScan.length;
+                console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
+
                 const spendableEur = eurBalance - MIN_EUR_RESERVE;
                 if (!marketContext.canBuy || spendableEur <= 0) {
                     await new Promise(resolve => setTimeout(resolve, 15000));
@@ -534,10 +574,8 @@ async function runBotLoop() {
                 }
 
                 const candidates = [];
-                for (const symbol of allEurAltSymbols) {
+                for (const symbol of moversToScan) {
                     try {
-                        if (stoppedSymbolsCooldown[symbol] && Date.now() < stoppedSymbolsCooldown[symbol]) continue;
-
                         const baseCurr = normalizeAssetCode(symbol.split('/')[0]);
                         if (isExcludedAsset(baseCurr)) continue;
 
@@ -578,7 +616,7 @@ async function runBotLoop() {
                     const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, rawAmount));
                     if (!formattedAmount || formattedAmount <= 0) continue;
 
-                    console.log(`[AUTO-SELECT BUY] ${cand.symbol} EUR ${availableNow.toFixed(2)} (Score ${cand.setup.score.toFixed(1)}) | ${cand.setup.reason}`);
+                    console.log(`[MOVER BUY] ${cand.symbol} EUR ${availableNow.toFixed(2)} (Score ${cand.setup.score.toFixed(1)}) | ${cand.setup.reason}`);
 
                     try {
                         const order = await exchange.createMarketBuyOrder(cand.symbol, formattedAmount);
@@ -612,7 +650,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Auto-Scanner Kraken in ascolto sulla porta ${PORT}`);
+    console.log(`Server Movers Kraken in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
