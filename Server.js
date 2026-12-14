@@ -15,15 +15,16 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Altcoin su Spinta BTC avviato: Compra altcoin quando BTC spinge, chiude tutto se BTC scende o corregge.";
+let lastLog = "Bot Altcoin su BTC avviato: Incrocio EMA 7/14 + capitale EUR dinamico (nessuna soglia fissa €10).";
 let activeWatchlist = [];
 let btcState = {
-    regime: 'CORRECTING',
+    regime: 'FLAT',
     canBuy: false,
-    closeOpenPositions: true,
+    closeOpenPositions: false,
     temp: 50,
     chg5mPct: 0,
     chg15mPct: 0,
+    ema7_14Status: 'NEUTRO',
     label: "BTC: IN ATTESA ANALISI"
 };
 
@@ -45,27 +46,27 @@ const customWatchlistSymbols = [
     'UNI/EUR', 'ENA/EUR'
 ];
 
-// Parametri Operativi
-const ORDER_SIZE_EUR = 10;
-const FIXED_TP_GROSS_PCT = 1.85;       // TP tetto massimo durante la spinta BTC
+// Parametri Operativi (nessuna soglia fissa a 10€)
+const MIN_EUR_RESERVE = 1.00;
+const FIXED_TP_GROSS_PCT = 1.85;
 const TRAILING_ARM_GROSS_PCT = 1.25;
 const TRAILING_FLOOR_GROSS_PCT = 0.85;
 const TRAILING_PULLBACK_PCT = 0.30;
 const STOP_LOSS_FAST_CUT_PCT = -1.35;
 
-// Soglie Direzione BTC (spinta rialzista vs discesa/correzione)
-const BTC_MIN_15M_RISE_PCT = 0.18;     // Spinta 15m minima di BTC per comprare altcoin
-const BTC_MIN_5M_RISE_PCT = 0.04;      // Candela 5m di BTC in salita
-const BTC_PULLBACK_5M_PCT = -0.06;     // Correzione/calata immediata su 5m di BTC -> chiude le altcoin
-const BTC_PULLBACK_15M_PCT = -0.10;    // Correzione/calata su 15m di BTC -> chiude le altcoin
+// Soglie Direzione BTC ricalibrate
+const BTC_MIN_15M_RISE_PCT = 0.08;
+const BTC_MIN_5M_RISE_PCT = 0.03;
+const BTC_PULLBACK_5M_PCT = -0.15;
+const BTC_PULLBACK_15M_PCT = -0.22;
 
 // Order Book & Filtri Altcoin
-const MAX_ALLOWED_SPREAD_PCT = 0.45;
-const MIN_BOOK_DEPTH_EUR = 150;
-const MIN_TRACKED_POSITION_EUR = 1.50;
-const MIN_COIN_AMOUNT_FLOOR = 0.002;
-const MIN_ROOM_TO_RESISTANCE_PCT = 1.40;
-const SYMBOL_STOP_COOLDOWN_MS = 25 * 60 * 1000;
+const MAX_ALLOWED_SPREAD_PCT = 0.55;
+const MIN_BOOK_DEPTH_EUR = 80;
+const MIN_TRACKED_POSITION_EUR = 1.00;
+const MIN_COIN_AMOUNT_FLOOR = 0.0005;
+const MIN_ROOM_TO_RESISTANCE_PCT = 1.15;
+const SYMBOL_STOP_COOLDOWN_MS = 20 * 60 * 1000;
 
 function renderOpenPositionsHtml() {
     const entries = Object.entries(activePositions);
@@ -123,12 +124,12 @@ app.get('/', (req, res) => {
     const semaforoColor = btcState.canBuy ? '#4ade80' : '#f87171';
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Altcoin su Trade BTC</title></head>
+            <head><title>Cryptobot39 - EMA 7/14 & BTC</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Altcoin su Trade BTC: Sale = Compra / Scende o Corregge = Chiude) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (EMA 7/14 + Regola BTC + Size EUR Dinamica) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${semaforoColor};"><b>${btcState.label}</b></p>
                 <p><b>Ultima attività:</b> ${lastLog}</p>
-                <p><b>Regola:</b> Acquisti ${btcState.canBuy ? 'ATTIVI (BTC in spinta)' : 'BLOCCATI'} | Chiusura posizioni se BTC scende/corregge: ${btcState.closeOpenPositions ? 'ATTIVA' : 'NO'} | TP Tetto: +${FIXED_TP_GROSS_PCT}% | Stop: ${STOP_LOSS_FAST_CUT_PCT}%</p>
+                <p><b>Strategia:</b> Incrocio EMA 7/14 | Acquisti ${btcState.canBuy ? 'ATTIVI' : 'IN ATTESA'} | Chiusura su discesa/correzione BTC: ${btcState.closeOpenPositions ? 'ATTIVA' : 'NO'} | Nessuna soglia fissa 10€</p>
                 <h3>Posizioni Già Aperte (>= €${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
                 <p style="margin-top:16px;"><b>Watchlist Attiva:</b> ${activeWatchlist.length > 0 ? activeWatchlist.join(', ') : 'Sincronizzazione in corso...'}</p>
@@ -176,6 +177,34 @@ function calculateEMA(values, period) {
         ema = values[i] * k + ema * (1 - k);
     }
     return ema;
+}
+
+function evaluateEma7_14Cross(closes) {
+    if (!closes || closes.length < 16) {
+        return { crossBullish: false, crossBearish: false, isBullish: false, isBearish: false, status: 'ND' };
+    }
+    const prevCloses = closes.slice(0, -1);
+    const ema7Prev = calculateEMA(prevCloses, 7);
+    const ema14Prev = calculateEMA(prevCloses, 14);
+    const ema7Cur = calculateEMA(closes, 7);
+    const ema14Cur = calculateEMA(closes, 14);
+
+    if (!ema7Prev || !ema14Prev || !ema7Cur || !ema14Cur) {
+        return { crossBullish: false, crossBearish: false, isBullish: false, isBearish: false, status: 'ND' };
+    }
+
+    const crossBullish = ema7Prev <= ema14Prev && ema7Cur > ema14Cur;
+    const crossBearish = ema7Prev >= ema14Prev && ema7Cur < ema14Cur;
+    const isBullish = ema7Cur > ema14Cur;
+    const isBearish = ema7Cur < ema14Cur;
+
+    let status = 'EMA7==14';
+    if (crossBullish) status = 'INCROCIO_LONG_7>14';
+    else if (crossBearish) status = 'INCROCIO_SHORT_7<14';
+    else if (isBullish) status = 'EMA7>14';
+    else if (isBearish) status = 'EMA7<14';
+
+    return { crossBullish, crossBearish, isBullish, isBearish, status };
 }
 
 function calculateRSI(closes, period = 14) {
@@ -254,19 +283,20 @@ function calculateParabolicSAR(ohlcv, step = 0.02, maxStep = 0.2) {
     return { sar, isLong };
 }
 
-// ================= MOTORE REGOLA BTC: SALE = COMPRA ALTCOIN / SCENDE O CORREGGE = CHIUDE =================
+// ================= MOTORE REGOLA BTC CON EMA 7/14 =================
 
 async function evaluateBitcoinMasterSignal() {
     const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
     if (!btcSymbol) {
         return {
-            regime: 'CORRECTING',
+            regime: 'FLAT',
             canBuy: false,
-            closeOpenPositions: true,
+            closeOpenPositions: false,
             temp: 50,
             chg5mPct: 0,
             chg15mPct: 0,
-            label: "BTC: ND -> NON COMPRO / CHIUDE POSIZIONI"
+            ema7_14Status: 'ND',
+            label: "BTC: coppia non trovata -> IN ATTESA"
         };
     }
 
@@ -276,73 +306,58 @@ async function evaluateBitcoinMasterSignal() {
             exchange.fetchOHLCV(btcSymbol, '15m', undefined, 30)
         ]);
 
-        if (!btc5m || btc5m.length < 22 || !btc15m || btc15m.length < 22) {
+        if (!btc5m || btc5m.length < 16 || !btc15m || btc15m.length < 16) {
             return {
-                regime: 'CORRECTING',
+                regime: 'FLAT',
                 canBuy: false,
-                closeOpenPositions: true,
+                closeOpenPositions: false,
                 temp: 50,
                 chg5mPct: 0,
                 chg15mPct: 0,
-                label: "BTC: Dati brevi -> NON COMPRO / CHIUDE POSIZIONI"
+                ema7_14Status: 'ND',
+                label: "BTC: dati brevi -> IN ATTESA"
             };
         }
 
         const closes5m = btc5m.map(c => c[4]);
-        const closes15m = btc15m.map(c => c[4]);
         const price = closes5m[closes5m.length - 1];
         const prev5mClose = closes5m[closes5m.length - 2];
-        const price15mAgo = closes5m[closes5m.length - 4] || price;
+        const price15mAgo = closes5m[Math.max(0, closes5m.length - 4)] || price;
 
         const chg5mPct = prev5mClose > 0 ? ((price - prev5mClose) / prev5mClose) * 100 : 0;
         const chg15mPct = price15mAgo > 0 ? ((price - price15mAgo) / price15mAgo) * 100 : 0;
 
-        const ema9_5m = calculateEMA(closes5m, 9);
-        const ema21_5m = calculateEMA(closes5m, 21);
-        const ema9_15m = calculateEMA(closes15m, 9);
+        const ema7_5m = calculateEMA(closes5m, 7);
+        const ema14_5m = calculateEMA(closes5m, 14);
+        const cross5m = evaluateEma7_14Cross(closes5m);
         const sar5m = calculateParabolicSAR(btc5m, 0.02, 0.2);
-        const rsi5m = calculateRSI(closes5m, 14);
 
         const last5m = btc5m[btc5m.length - 1];
         const prev5m = btc5m[btc5m.length - 2];
-        const isLastGreen = last5m[4] > last5m[1];
         const isLastRed = last5m[4] < last5m[1];
         const twoRed5m = isLastRed && prev5m[4] < prev5m[1];
 
-        let temp = 50;
-        if (chg15mPct >= 0.35) temp += 18;
-        else if (chg15mPct >= 0.18) temp += 12;
-        else if (chg15mPct <= -0.25) temp -= 22;
-        else if (chg15mPct < 0) temp -= 12;
+        let temp = 50 + Math.round(chg15mPct * 45) + Math.round(chg5mPct * 60);
+        if (cross5m.crossBullish) temp += 10;
+        else if (cross5m.isBullish) temp += 6;
+        else if (cross5m.crossBearish) temp -= 10;
+        else if (cross5m.isBearish) temp -= 6;
+        temp = Math.max(0, Math.min(100, temp));
 
-        if (ema9_5m && ema21_5m) {
-            if (price > ema9_5m && ema9_5m >= ema21_5m) temp += 12;
-            else if (price < ema9_5m) temp -= 14;
-        }
-        if (sar5m) temp += sar5m.isLong ? 8 : -10;
-        if (isLastGreen) temp += 5;
-        if (isLastRed) temp -= 5;
-        if (twoRed5m) temp -= 8;
-        temp = Math.max(0, Math.min(100, Math.round(temp)));
-
-        // Rileva qualsiasi discesa o correzione di BTC
+        // Discesa o correzione di BTC con conferma EMA 7/14 o calo percentuale
         const isBtcFallingOrCorrecting =
             chg5mPct <= BTC_PULLBACK_5M_PCT ||
             chg15mPct <= BTC_PULLBACK_15M_PCT ||
-            (isLastRed && ema9_5m && price < ema9_5m) ||
-            (sar5m && !sar5m.isLong) ||
-            twoRed5m;
+            (cross5m.crossBearish && isLastRed) ||
+            (twoRed5m && cross5m.isBearish && ema7_5m && price < ema7_5m);
 
-        // Condizione per comprare altcoin: BTC sta effettivamente salendo in spinta
+        // Spinta rialzista di BTC con EMA 7/14 positiva o incrocio rialzista
         const isBtcRising =
             !isBtcFallingOrCorrecting &&
-            chg15mPct >= BTC_MIN_15M_RISE_PCT &&
-            chg5mPct >= BTC_MIN_5M_RISE_PCT &&
-            isLastGreen &&
-            ema9_5m && ema21_5m && price > ema9_5m && ema9_5m >= ema21_5m &&
-            ema9_15m && price >= ema9_15m &&
-            sar5m && sar5m.isLong &&
-            rsi5m >= 52 && rsi5m <= 74;
+            (chg15mPct >= BTC_MIN_15M_RISE_PCT || chg5mPct >= BTC_MIN_5M_RISE_PCT || cross5m.crossBullish) &&
+            cross5m.isBullish &&
+            (!ema7_5m || price >= ema7_5m * 0.999) &&
+            (!sar5m || sar5m.isLong || chg15mPct >= BTC_MIN_15M_RISE_PCT);
 
         if (isBtcRising) {
             return {
@@ -352,7 +367,8 @@ async function evaluateBitcoinMasterSignal() {
                 temp,
                 chg5mPct,
                 chg15mPct,
-                label: `BTC SALE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m) -> COMPRO ALTCOIN`
+                ema7_14Status: cross5m.status,
+                label: `BTC SALE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status}) -> COMPRO ALTCOIN`
             };
         }
 
@@ -364,11 +380,11 @@ async function evaluateBitcoinMasterSignal() {
                 temp,
                 chg5mPct,
                 chg15mPct,
-                label: `BTC SCENDE/CORREGGE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m) -> CHIUDO POSIZIONI E NON COMPRO`
+                ema7_14Status: cross5m.status,
+                label: `BTC SCENDE/CORREGGE (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status}) -> CHIUDO POSIZIONI E NON COMPRO`
             };
         }
 
-        // Fase piatta senza spinta: non compra e chiude posizioni se BTC perde supporto/momentum
         return {
             regime: 'FLAT',
             canBuy: false,
@@ -376,74 +392,66 @@ async function evaluateBitcoinMasterSignal() {
             temp,
             chg5mPct,
             chg15mPct,
-            label: `BTC IN PAUSA (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m) -> NON COMPRO`
+            ema7_14Status: cross5m.status,
+            label: `BTC IN ATTESA SPINTA (${chg5mPct >= 0 ? '+' : ''}${chg5mPct.toFixed(2)}% 5m | ${chg15mPct >= 0 ? '+' : ''}${chg15mPct.toFixed(2)}% 15m | ${cross5m.status})`
         };
     } catch (e) {
         return {
-            regime: 'CORRECTING',
+            regime: 'FLAT',
             canBuy: false,
-            closeOpenPositions: true,
+            closeOpenPositions: false,
             temp: 50,
             chg5mPct: 0,
             chg15mPct: 0,
-            label: "BTC: Errore dati -> CHIUDO POSIZIONI E NON COMPRO"
+            ema7_14Status: 'ERR',
+            label: "BTC: errore temporaneo -> IN ATTESA"
         };
     }
 }
 
-// ================= SELEZIONE ALTCOIN IN SPINTA QUANDO BTC SALE =================
+// ================= SELEZIONE ALTCOIN CON INCROCIO EMA 7/14 =================
 
 function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
-    if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25) {
+    if (!ohlcv5m || ohlcv5m.length < 16 || !ohlcv15m || ohlcv15m.length < 16) {
         return { valid: false, score: 0, reason: "Dati insufficienti" };
     }
 
     const closes5m = ohlcv5m.map(c => c[4]);
     const highs5m = ohlcv5m.map(c => c[2]);
     const vols5m = ohlcv5m.map(c => c[5]);
-
-    const closes15m = ohlcv15m.map(c => c[4]);
     const highs15m = ohlcv15m.map(c => c[2]);
 
     const currentPrice = closes5m[closes5m.length - 1];
     const prevClose5m = closes5m[closes5m.length - 2];
     const last5m = ohlcv5m[ohlcv5m.length - 1];
 
-    // La coin deve spingere al rialzo adesso
-    const isGreen5m = last5m[4] > last5m[1] && currentPrice > prevClose5m;
-    if (!isGreen5m) {
-        return { valid: false, score: 0, reason: "Candela 5m non in spinta" };
+    const chgAlt5mPct = prevClose5m > 0 ? ((currentPrice - prevClose5m) / prevClose5m) * 100 : 0;
+    if (last5m[4] < last5m[1] && chgAlt5mPct < -0.25) {
+        return { valid: false, score: 0, reason: "Candela 5m in calo" };
     }
 
-    const ema9_5m = calculateEMA(closes5m, 9);
-    const ema21_5m = calculateEMA(closes5m, 21);
-    const ema9_15m = calculateEMA(closes15m, 9);
-    const ema21_15m = calculateEMA(closes15m, 21);
-
-    if (!ema9_5m || !ema21_5m || currentPrice <= ema9_5m || ema9_5m < ema21_5m) {
-        return { valid: false, score: 0, reason: "EMA 5m non allineate" };
-    }
-    if (!ema9_15m || !ema21_15m || currentPrice < ema9_15m) {
-        return { valid: false, score: 0, reason: "Sotto EMA9 15m" };
-    }
-
+    const ema7_5m = calculateEMA(closes5m, 7);
+    const cross5m = evaluateEma7_14Cross(closes5m);
     const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
-    if (!sar5m || !sar5m.isLong) {
-        return { valid: false, score: 0, reason: "SAR 5m non long" };
+    const rsi5m = calculateRSI(closes5m, 14);
+
+    if (rsi5m >= 68) {
+        return { valid: false, score: 0, reason: `RSI 5m tirato (${rsi5m.toFixed(0)})` };
     }
 
-    const rsi5m = calculateRSI(closes5m, 14);
-    const rsi15m = calculateRSI(closes15m, 14);
-    if (rsi5m < 48 || rsi5m >= 66 || rsi15m >= 68) {
-        return { valid: false, score: 0, reason: `RSI fuori finestra (${rsi5m.toFixed(0)}/${rsi15m.toFixed(0)})` };
+    // Spinta basata su incrocio/struttura EMA 7/14 o candela in spinta
+    const hasEma7_14Momentum =
+        cross5m.crossBullish ||
+        (cross5m.isBullish && (!ema7_5m || currentPrice >= ema7_5m * 0.998)) ||
+        (last5m[4] > last5m[1] && chgAlt5mPct >= 0.05 && (!ema7_5m || currentPrice >= ema7_5m * 0.995));
+
+    if (!hasEma7_14Momentum) {
+        return { valid: false, score: 0, reason: `Nessuna spinta EMA 7/14 (${cross5m.status})` };
     }
 
     const avgVol5m = vols5m.slice(-8, -1).reduce((a, b) => a + b, 0) / 7;
     const curVol = last5m[5] || 0;
-    const volRatio = avgVol5m > 0 ? curVol / avgVol5m : 1;
-    if (volRatio < 0.90) {
-        return { valid: false, score: 0, reason: `Volumi bassi (${volRatio.toFixed(1)}x)` };
-    }
+    const volRatio = avgVol5m > 0 && curVol > 0 ? curVol / avgVol5m : 1;
 
     const res5m = Math.max(...highs5m.slice(-12, -1));
     const res15m = Math.max(...highs15m.slice(-12, -1));
@@ -452,23 +460,21 @@ function evaluateAltcoinFollowSetup(ohlcv5m, ohlcv15m) {
     const nearestResPct = Math.min(room5m, room15m);
 
     if (nearestResPct < MIN_ROOM_TO_RESISTANCE_PCT) {
-        return { valid: false, score: 0, reason: `Resistenza vicina (+${nearestResPct.toFixed(2)}%)` };
+        return { valid: false, score: 0, reason: `Resistenza troppo vicina (+${nearestResPct.toFixed(2)}%)` };
     }
 
-    // Spinta relativa recente della coin per dare priorità a quelle che spingono di più
-    const chgAlt5mPct = prevClose5m > 0 ? ((currentPrice - prevClose5m) / prevClose5m) * 100 : 0;
-
     let score = 0;
-    score += Math.max(0, chgAlt5mPct) * 2.5;
-    score += Math.min(3, volRatio);
-    score += (rsi5m >= 52 && rsi5m <= 62) ? 2.0 : 1.0;
-    score += (ema9_15m > ema21_15m) ? 2.0 : 1.0;
-    score += Math.min(2.5, nearestResPct);
+    score += Math.max(0, chgAlt5mPct) * 3.0;
+    if (cross5m.crossBullish) score += 3.0;
+    else if (cross5m.isBullish) score += 2.0;
+    if (sar5m && sar5m.isLong) score += 1.25;
+    score += Math.min(2.5, volRatio);
+    score += Math.min(2.0, nearestResPct);
 
     return {
         valid: true,
         score,
-        reason: `Spinta ${chgAlt5mPct >= 0 ? '+' : ''}${chgAlt5mPct.toFixed(2)}% + EMA9>21 + SAR Long + Vol ${volRatio.toFixed(1)}x + Spazio +${nearestResPct.toFixed(1)}%`
+        reason: `${cross5m.status} | Spinta ${chgAlt5mPct >= 0 ? '+' : ''}${chgAlt5mPct.toFixed(2)}% | RSI ${rsi5m.toFixed(0)} | Vol ${volRatio.toFixed(1)}x | Spazio +${nearestResPct.toFixed(1)}%`
     };
 }
 
@@ -525,7 +531,6 @@ async function runBotLoop() {
                     return !isExcludedAsset(base) && exchange.markets[sym] && exchange.markets[sym].active;
                 });
 
-                // 1. CONTROLLO PRIMARIO SU BTC
                 btcState = await evaluateBitcoinMasterSignal();
 
                 const balance = await exchange.fetchBalance();
@@ -540,7 +545,6 @@ async function runBotLoop() {
                     return !isExcludedAsset(normalizeAssetCode(rawCurrency));
                 });
 
-                // 2. GESTIONE POSIZIONI APERTE: SE BTC SCENDE O CORREGGE -> CHIUDE LE POSIZIONI
                 const trackedSymbolsSet = new Set();
                 const openSummaryList = [];
 
@@ -597,7 +601,7 @@ async function runBotLoop() {
 
                         let shouldClose = false;
                         let closeReason = "";
-                        let statusLabel = btcState.canBuy ? "BTC SALE: SPINGO" : "BTC IN PAUSA";
+                        let statusLabel = btcState.canBuy ? "BTC SALE: SPINGO" : "BTC IN ATTESA";
                         let isEmergency = false;
 
                         if (profitPercentage <= STOP_LOSS_FAST_CUT_PCT) {
@@ -673,14 +677,14 @@ async function runBotLoop() {
                     console.log(`[Posizioni Aperte]: ${openSummaryList.join(' | ')}`);
                 }
 
-                // 3. COMPRA ALTCOIN SOLO QUANDO BTC SALE
                 if (!btcState.canBuy) {
                     lastLog = `${btcState.label}`;
                     await new Promise(resolve => setTimeout(resolve, 15000));
                     continue;
                 }
 
-                if (eurBalance < 5) {
+                const availableEurToSpend = eurBalance - MIN_EUR_RESERVE;
+                if (availableEurToSpend <= 0) {
                     await new Promise(resolve => setTimeout(resolve, 15000));
                     continue;
                 }
@@ -696,7 +700,7 @@ async function runBotLoop() {
                             exchange.fetchOHLCV(symbol, '5m', undefined, 35),
                             exchange.fetchOHLCV(symbol, '15m', undefined, 35)
                         ]);
-                        if (!ohlcv5m || ohlcv5m.length < 25 || !ohlcv15m || ohlcv15m.length < 25) continue;
+                        if (!ohlcv5m || ohlcv5m.length < 16 || !ohlcv15m || ohlcv15m.length < 16) continue;
 
                         const currentPrice = ohlcv5m[ohlcv5m.length - 1][4];
                         const matchingKeys = Object.keys(totalBalances).filter(k => normalizeAssetCode(k) === baseCurrency);
@@ -710,11 +714,16 @@ async function runBotLoop() {
                     } catch (e) {}
                 }
 
-                // Ordina per spinta e qualità per privilegiare le altcoin che spingono di più
                 candidates.sort((a, b) => b.setup.score - a.setup.score);
 
                 for (const cand of candidates) {
-                    if (eurBalance < 5) break;
+                    const spendableNow = eurBalance - MIN_EUR_RESERVE;
+                    if (spendableNow <= 0) break;
+
+                    const marketMinCost = exchange.markets[cand.symbol]?.limits?.cost?.min || 0;
+                    if (marketMinCost > 0 && spendableNow < marketMinCost) {
+                        continue;
+                    }
 
                     const bookEval = await evaluateOrderBookForExecution(cand.symbol, 'buy');
                     if (!bookEval.ok) {
@@ -722,14 +731,14 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    const targetInvestmentSize = Math.min(ORDER_SIZE_EUR, eurBalance);
+                    const targetInvestmentSize = spendableNow;
                     const refPrice = bookEval.bestAsk > 0 ? bookEval.bestAsk : cand.currentPrice;
                     const rawAmount = targetInvestmentSize / refPrice;
                     const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, rawAmount));
 
                     if (!formattedAmount || formattedAmount <= 0) continue;
 
-                    console.log(`[BTC SALE -> BUY ALTCOIN] ~€${targetInvestmentSize} su ${cand.symbol} (Score ${cand.setup.score.toFixed(1)}) | ${cand.setup.reason}`);
+                    console.log(`[BTC SALE -> BUY ALTCOIN] €${targetInvestmentSize.toFixed(2)} su ${cand.symbol} (Score ${cand.setup.score.toFixed(1)}) | ${cand.setup.reason}`);
 
                     try {
                         const buyOrder = await exchange.createMarketBuyOrder(cand.symbol, formattedAmount);
@@ -749,8 +758,8 @@ async function runBotLoop() {
                         totalBalances[cand.baseCurrency] = (totalBalances[cand.baseCurrency] || 0) + execAmount;
                         eurBalance = Math.max(0, eurBalance - spentEur);
 
-                        console.log(`[BUY MARKET OK] Acquistati ~€${spentEur.toFixed(2)} di ${cand.symbol} @ €${execPrice}`);
-                        lastLog = `BTC in spinta -> Acquistati ~€${spentEur.toFixed(2)} di ${cand.symbol}`;
+                        console.log(`[BUY MARKET OK] Acquistati €${spentEur.toFixed(2)} di ${cand.symbol} @ €${execPrice}`);
+                        lastLog = `BTC in spinta -> Acquistati €${spentEur.toFixed(2)} di ${cand.symbol}`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (orderErr) {
                         console.log(`[ERRORE ORDINE KRAKEN su ${cand.symbol}]:`, orderErr.message);
@@ -766,7 +775,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Altcoin su Trade BTC in ascolto sulla porta ${PORT}`);
+    console.log(`Server EMA 7/14 + Regola BTC + Size Dinamica in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
