@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e createOrder con diagnostica grezza.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e test invio ordine con cost/errori completi.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -529,7 +529,7 @@ function analyzeAltcoinIndicatorsAndTp(ohlcv5m, ohlcv15m, regime, baseGrossTpPct
     const curPrice = closes5m[closes5m.length - 1];
     if (!curPrice || curPrice <= 0) return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: "Prezzo non valido" };
 
-    // Fibonacci solo come riferimento per capire come sta andando il trend
+    // Fibonacci solo come riferimento per leggere come sta andando il trend
     const fibRef = getFibonacciTrendReference(ohlcv15m, 32);
 
     const ema7 = calculateEMA(closes5m, 7);
@@ -888,10 +888,18 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    console.log(`[TENTO CREATE-ORDER BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
+                    const costEurRounded = Number(availableNow.toFixed(2));
+                    console.log(`[TENTO BUY COST] ${cand.symbol} | EUR ${costEurRounded.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
 
                     try {
-                        const order = await exchange.createOrder(cand.symbol, 'market', 'buy', formattedAmount);
+                        const order = await exchange.createOrder(
+                            cand.symbol,
+                            'market',
+                            'buy',
+                            formattedAmount,
+                            undefined,
+                            { cost: costEurRounded }
+                        );
                         console.log(`[RAW KRAKEN BUY] ${cand.symbol}:`, JSON.stringify(order));
 
                         if (!order || (!order.id && !(order.filled > 0))) {
@@ -918,7 +926,8 @@ async function runBotLoop() {
                         lastLog = `Comprato a mercato ${cand.symbol} per EUR ${spent.toFixed(2)} (ID: ${order.id || 'n/d'})`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
-                        console.log(`[ERRORE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr));
+                        const errDump = JSON.stringify(buyErr, Object.getOwnPropertyNames(buyErr));
+                        console.log(`[ERRORE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr), '| DETTAGLIO:', errDump);
                         lastLog = `Errore acquisto ${cand.symbol}: ${buyErr?.message || String(buyErr)}`;
                     }
                 }
