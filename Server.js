@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e tetto acquisto 10 EUR.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, rimbalzo e skip automatico coppie bloccate.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -31,6 +31,7 @@ let marketContext = {
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
+let blockedBuySymbols = {}; // Coppie che non fanno comprare: { [symbol]: timestampScadenza }
 
 // Escludiamo BTC, ETH, EUR e stablecoin; le altcoin vengono scelte dinamicamente su Kraken
 const excludedAssets = new Set([
@@ -50,11 +51,27 @@ const MIN_BOOK_DEPTH_EUR = 30;
 const MIN_TRACKED_POSITION_EUR = 1.00;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 const SYMBOL_STOP_COOLDOWN_MS = 15 * 60 * 1000;
+const UNBUYABLE_SYMBOL_COOLDOWN_MS = 60 * 60 * 1000; // 1 ora di esclusione automatica se non fa comprare
 
 // Screening coppie EUR in movimento
 const TOP_MOVERS_TO_ANALYZE = 40;
 const MIN_RECENT_RANGE_PCT = 0.50;
 const MIN_QUOTE_VOLUME_EUR = 800;
+
+function isSymbolBlockedForBuy(symbol) {
+    const exp = blockedBuySymbols[symbol];
+    if (!exp) return false;
+    if (Date.now() >= exp) {
+        delete blockedBuySymbols[symbol];
+        return false;
+    }
+    return true;
+}
+
+function blockSymbolForBuy(symbol, reason) {
+    blockedBuySymbols[symbol] = Date.now() + UNBUYABLE_SYMBOL_COOLDOWN_MS;
+    console.log(`[ESCLUSA BUY 60m] ${symbol}: ${reason}`);
+}
 
 function renderOpenPositionsHtml() {
     const entries = Object.entries(activePositions);
@@ -116,6 +133,8 @@ app.get('/', (req, res) => {
         ? '#4ade80'
         : (marketContext.regime === 'LATERALE' ? '#facc15' : '#f87171');
 
+    const excludedList = Object.keys(blockedBuySymbols).filter(s => isSymbolBlockedForBuy(s));
+
     res.send(`
         <html>
             <head><title>Cryptobot39 - Gestione Lorda, BTC & Rimbalzo</title></head>
@@ -124,6 +143,7 @@ app.get('/', (req, res) => {
                 <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
                 <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>Max Buy:</b> EUR ${MAX_BUY_EUR.toFixed(2)} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
+                <p><b>Coppie escluse temporaneamente per blocco acquisto:</b> ${excludedList.length > 0 ? excludedList.join(', ') : 'Nessuna'}</p>
                 <h3>Posizioni Aperte (>= EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
             </body>
@@ -132,7 +152,7 @@ app.get('/', (req, res) => {
 });
 
 app.get('/api/positions', (req, res) => {
-    res.json({ success: true, marketContext, positions: activePositions });
+    res.json({ success: true, marketContext, positions: activePositions, blockedBuySymbols });
 });
 
 app.post('/api/toggle', (req, res) => {
@@ -366,6 +386,7 @@ function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
 
     for (const symbol of allEurAltSymbols) {
         if (stoppedSymbolsCooldown[symbol] && Date.now() < stoppedSymbolsCooldown[symbol]) continue;
+        if (isSymbolBlockedForBuy(symbol)) continue;
         const t = tickersMap ? tickersMap[symbol] : null;
         if (!t) continue;
 
@@ -816,7 +837,7 @@ async function runBotLoop() {
                     if (!trackedSet.has(symKey)) delete activePositions[symKey];
                 }
 
-                // 2. Screening rapido via fetchTickers per analizzare solo chi si muove
+                // 2. Screening rapido via fetchTickers per analizzare solo chi si muove (escludendo coppie bloccate)
                 let tickersMap = {};
                 try {
                     tickersMap = await exchange.fetchTickers(allEurAltSymbols);
@@ -836,6 +857,7 @@ async function runBotLoop() {
 
                 const candidates = [];
                 for (const symbol of moversToScan) {
+                    if (isSymbolBlockedForBuy(symbol)) continue;
                     try {
                         const baseCurr = normalizeAssetCode(symbol.split('/')[0]);
                         if (isExcludedAsset(baseCurr)) continue;
@@ -864,6 +886,8 @@ async function runBotLoop() {
                 console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Candidati: ${candidates.length} | ${marketContext.label}`);
 
                 for (const cand of candidates) {
+                    if (isSymbolBlockedForBuy(cand.symbol)) continue;
+
                     const availableNow = Math.min(MAX_BUY_EUR, eurBalance - MIN_EUR_RESERVE);
                     if (availableNow <= 0) break;
 
@@ -902,11 +926,12 @@ async function runBotLoop() {
                         });
                         console.log(`[PRIVATE ADD_ORDER RESPONSE] ${cand.symbol}:`, JSON.stringify(rawRes));
 
+                        const apiErrors = Array.isArray(rawRes?.error) ? rawRes.error : [];
                         const txids = Array.isArray(rawRes?.result?.txid) ? rawRes.result.txid : [];
                         const orderId = txids[0] || null;
 
-                        if (!orderId) {
-                            console.log(`[ATTENZIONE PRIVATE BUY] ${cand.symbol}: nessun txid restituito da Kraken`);
+                        if (apiErrors.length > 0 || !orderId) {
+                            blockSymbolForBuy(cand.symbol, apiErrors.length > 0 ? apiErrors.join(', ') : 'nessun txid');
                             continue;
                         }
 
@@ -929,9 +954,10 @@ async function runBotLoop() {
                         lastLog = `Comprato a mercato ${cand.symbol} (TXID: ${orderId})`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
-                        const errDump = JSON.stringify(buyErr, Object.getOwnPropertyNames(buyErr));
-                        console.log(`[ERRORE PRIVATE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr), '| DETTAGLIO:', errDump);
-                        lastLog = `Errore acquisto ${cand.symbol}: ${buyErr?.message || String(buyErr)}`;
+                        const errMsg = buyErr?.message || String(buyErr);
+                        console.log(`[ERRORE PRIVATE BUY ${cand.symbol}]:`, errMsg);
+                        blockSymbolForBuy(cand.symbol, errMsg);
+                        lastLog = `Esclusa temporaneamente ${cand.symbol}: ${errMsg}`;
                     }
                 }
             }
