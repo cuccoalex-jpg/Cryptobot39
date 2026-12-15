@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, rimbalzo e skip automatico coppie bloccate.";
+let lastLog = "Bot Kraken avviato: ordini LIMIT aggressivi, uso intero saldo EUR, valori lordi, BTC, incasso utile e rimbalzo.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -41,14 +41,14 @@ const excludedAssets = new Set([
 ]);
 
 // Parametri operativi (TUTTE LE PERCENTUALI SONO LORDE)
-const MIN_EUR_RESERVE = 1.00;
-const MAX_BUY_EUR = 10.00;              // Importo massimo per singolo acquisto
+const MIN_EUR_RESERVE = 0.02;            // Riserva minima tecnica per arrotondamenti
+const LIMIT_BUY_SLIPPAGE_PCT = 0.10;     // Prezzo limit leggermente sopra bestAsk per esecuzione rapida
 const HARD_STOP_LOSS_GROSS_PCT = -1.45;  // Stop loss lordo massimo di protezione
 const DEFAULT_GROSS_TP_PCT = 1.45;       // TP lordo base di riferimento
 const MIN_LOCK_PROFIT_GROSS_PCT = 0.65;  // Utile lordo minimo per incassare quando rallenta/BTC frena
 const MAX_ALLOWED_SPREAD_PCT = 1.20;
 const MIN_BOOK_DEPTH_EUR = 30;
-const MIN_TRACKED_POSITION_EUR = 1.00;
+const MIN_TRACKED_POSITION_EUR = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 const SYMBOL_STOP_COOLDOWN_MS = 15 * 60 * 1000;
 const UNBUYABLE_SYMBOL_COOLDOWN_MS = 60 * 60 * 1000; // 1 ora di esclusione automatica se non fa comprare
@@ -137,13 +137,13 @@ app.get('/', (req, res) => {
 
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Gestione Lorda, BTC & Rimbalzo</title></head>
+            <head><title>Cryptobot39 - Ordini LIMIT, Saldo Totale & Gestione Lorda</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Valori Lordi + BTC + Incasso Utile + Valutazione Rimbalzo) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Ordini LIMIT + Intero Saldo EUR + Valori Lordi + BTC + Rimbalzo) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
-                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>Max Buy:</b> EUR ${MAX_BUY_EUR.toFixed(2)} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
-                <p><b>Coppie escluse temporaneamente per blocco acquisto:</b> ${excludedList.length > 0 ? excludedList.join(', ') : 'Nessuna'}</p>
+                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti LIMIT:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
+                <p><b>Coppie escluse temporaneamente:</b> ${excludedList.length > 0 ? excludedList.join(', ') : 'Nessuna'}</p>
                 <h3>Posizioni Aperte (>= EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
             </body>
@@ -467,7 +467,7 @@ async function evaluateMarketRegime() {
                 btcChg1hGrossPct: chg1hGrossPct,
                 btcChg3hGrossPct: chg3hGrossPct,
                 btcTrendOk: true,
-                label: `BTC FAVOREVOLE (1h +${chg1hGrossPct.toFixed(2)}% | 3h +${chg3hGrossPct.toFixed(2)}%) -> BUY ATTIVI, TP LORDO AMPIO`
+                label: `BTC FAVOREVOLE (1h +${chg1hGrossPct.toFixed(2)}% | 3h +${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT ATTIVI, TP LORDO AMPIO`
             };
         }
 
@@ -478,7 +478,7 @@ async function evaluateMarketRegime() {
             btcChg1hGrossPct: chg1hGrossPct,
             btcChg3hGrossPct: chg3hGrossPct,
             btcTrendOk,
-            label: `BTC LATERALE (1h ${chg1hGrossPct >= 0 ? '+' : ''}${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct >= 0 ? '+' : ''}${chg3hGrossPct.toFixed(2)}%) -> BUY ATTIVI, TP LORDO AUTONOMO`
+            label: `BTC LATERALE (1h ${chg1hGrossPct >= 0 ? '+' : ''}${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct >= 0 ? '+' : ''}${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT ATTIVI, TP LORDO AUTONOMO`
         };
     } catch (e) {
         return {
@@ -848,7 +848,7 @@ async function runBotLoop() {
                 const moversToScan = selectActiveMoversFromTickers(allEurAltSymbols, tickersMap);
                 activeMoversCount = moversToScan.length;
 
-                const spendableEur = Math.min(MAX_BUY_EUR, eurBalance - MIN_EUR_RESERVE);
+                const spendableEur = eurBalance - MIN_EUR_RESERVE;
                 if (!marketContext.canBuy || spendableEur <= 0) {
                     console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
                     await new Promise(resolve => setTimeout(resolve, 15000));
@@ -883,12 +883,12 @@ async function runBotLoop() {
                 }
 
                 candidates.sort((a, b) => b.setup.score - a.setup.score);
-                console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Candidati: ${candidates.length} | ${marketContext.label}`);
+                console.log(`[${now}] EUR disp: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Candidati: ${candidates.length} | ${marketContext.label}`);
 
                 for (const cand of candidates) {
                     if (isSymbolBlockedForBuy(cand.symbol)) continue;
 
-                    const availableNow = Math.min(MAX_BUY_EUR, eurBalance - MIN_EUR_RESERVE);
+                    const availableNow = eurBalance - MIN_EUR_RESERVE;
                     if (availableNow <= 0) break;
 
                     const minCost = exchange.markets[cand.symbol]?.limits?.cost?.min || 0;
@@ -903,8 +903,11 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    const refPrice = buyBook.bestAsk > 0 ? buyBook.bestAsk : cand.curPrice;
-                    const rawAmount = availableNow / refPrice;
+                    const baseAsk = buyBook.bestAsk > 0 ? buyBook.bestAsk : cand.curPrice;
+                    const rawLimitPrice = baseAsk * (1 + LIMIT_BUY_SLIPPAGE_PCT / 100);
+                    const limitPrice = Number(exchange.priceToPrecision(cand.symbol, rawLimitPrice)) || rawLimitPrice;
+
+                    const rawAmount = availableNow / limitPrice;
                     const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, rawAmount));
                     const minAmount = exchange.markets[cand.symbol]?.limits?.amount?.min || 0;
 
@@ -913,30 +916,40 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    const krakenPair = exchange.markets[cand.symbol]?.id || cand.symbol.replace('/', '');
-                    const volumeStr = exchange.amountToPrecision(cand.symbol, formattedAmount);
-                    console.log(`[TENTO PRIVATE ADD_ORDER] ${cand.symbol} (pair:${krakenPair}) | EUR ${availableNow.toFixed(2)} | vol ${volumeStr} @ ~${refPrice} | ${cand.setup.reason}`);
+                    console.log(`[TENTO LIMIT BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ limit ${limitPrice} | ${cand.setup.reason}`);
 
                     try {
-                        const rawRes = await exchange.privatePostAddOrder({
-                            pair: krakenPair,
-                            type: 'buy',
-                            ordertype: 'market',
-                            volume: String(volumeStr)
-                        });
-                        console.log(`[PRIVATE ADD_ORDER RESPONSE] ${cand.symbol}:`, JSON.stringify(rawRes));
+                        const orderRes = await exchange.createOrder(cand.symbol, 'limit', 'buy', formattedAmount, limitPrice);
+                        console.log(`[LIMIT BUY RESPONSE] ${cand.symbol}:`, JSON.stringify(orderRes));
 
-                        const apiErrors = Array.isArray(rawRes?.error) ? rawRes.error : [];
-                        const txids = Array.isArray(rawRes?.result?.txid) ? rawRes.result.txid : [];
-                        const orderId = txids[0] || null;
-
-                        if (apiErrors.length > 0 || !orderId) {
-                            blockSymbolForBuy(cand.symbol, apiErrors.length > 0 ? apiErrors.join(', ') : 'nessun txid');
+                        const orderId = orderRes?.id || null;
+                        if (!orderId) {
+                            blockSymbolForBuy(cand.symbol, 'nessun orderId restituito su limit buy');
                             continue;
                         }
 
-                        const execPrice = refPrice;
-                        const execAmount = Number(volumeStr) || formattedAmount;
+                        await new Promise(resolve => setTimeout(resolve, 2500));
+                        let finalOrder = orderRes;
+                        try {
+                            finalOrder = await exchange.fetchOrder(orderId, cand.symbol);
+                        } catch (fetchOrdErr) {}
+
+                        const filledAmt = typeof finalOrder?.filled === 'number' && finalOrder.filled > 0
+                            ? finalOrder.filled
+                            : (finalOrder?.status === 'closed' ? formattedAmount : 0);
+
+                        if (filledAmt <= 0 && finalOrder?.status === 'open') {
+                            try {
+                                await exchange.cancelOrder(orderId, cand.symbol);
+                            } catch (cancelErr) {}
+                            console.log(`[LIMIT NON ESEGUITO SUBITO] ${cand.symbol}: ordine cancellato per passare ad altra coppia`);
+                            continue;
+                        }
+
+                        const execAmount = filledAmt > 0 ? filledAmt : formattedAmount;
+                        const execPrice = (typeof finalOrder?.average === 'number' && finalOrder.average > 0)
+                            ? finalOrder.average
+                            : ((typeof finalOrder?.price === 'number' && finalOrder.price > 0) ? finalOrder.price : limitPrice);
                         const spent = execAmount * execPrice;
 
                         activePositions[cand.symbol] = {
@@ -951,11 +964,11 @@ async function runBotLoop() {
                         };
                         totalBalances[cand.baseCurr] = (totalBalances[cand.baseCurr] || 0) + execAmount;
                         eurBalance = Math.max(0, eurBalance - spent);
-                        lastLog = `Comprato a mercato ${cand.symbol} (TXID: ${orderId})`;
+                        lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice} (ID: ${orderId})`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
                         const errMsg = buyErr?.message || String(buyErr);
-                        console.log(`[ERRORE PRIVATE BUY ${cand.symbol}]:`, errMsg);
+                        console.log(`[ERRORE LIMIT BUY ${cand.symbol}]:`, errMsg);
                         blockSymbolForBuy(cand.symbol, errMsg);
                         lastLog = `Esclusa temporaneamente ${cand.symbol}: ${errMsg}`;
                     }
@@ -970,7 +983,7 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Gestione Lorda + BTC + Rimbalzo in ascolto sulla porta ${PORT}`);
+    console.log(`Server Ordini LIMIT + Intero Saldo EUR in ascolto sulla porta ${PORT}`);
     setTimeout(() => {
         runBotLoop();
     }, 3000);
