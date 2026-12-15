@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e invio diretto privatePostAddOrder.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e tetto acquisto 10 EUR.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -41,6 +41,7 @@ const excludedAssets = new Set([
 
 // Parametri operativi (TUTTE LE PERCENTUALI SONO LORDE)
 const MIN_EUR_RESERVE = 1.00;
+const MAX_BUY_EUR = 10.00;              // Importo massimo per singolo acquisto
 const HARD_STOP_LOSS_GROSS_PCT = -1.45;  // Stop loss lordo massimo di protezione
 const DEFAULT_GROSS_TP_PCT = 1.45;       // TP lordo base di riferimento
 const MIN_LOCK_PROFIT_GROSS_PCT = 0.65;  // Utile lordo minimo per incassare quando rallenta/BTC frena
@@ -122,7 +123,7 @@ app.get('/', (req, res) => {
                 <h1>Cryptobot39 (Valori Lordi + BTC + Incasso Utile + Valutazione Rimbalzo) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
-                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
+                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>Max Buy:</b> EUR ${MAX_BUY_EUR.toFixed(2)} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
                 <h3>Posizioni Aperte (>= EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
                 ${renderOpenPositionsHtml()}
             </body>
@@ -826,7 +827,7 @@ async function runBotLoop() {
                 const moversToScan = selectActiveMoversFromTickers(allEurAltSymbols, tickersMap);
                 activeMoversCount = moversToScan.length;
 
-                const spendableEur = eurBalance - MIN_EUR_RESERVE;
+                const spendableEur = Math.min(MAX_BUY_EUR, eurBalance - MIN_EUR_RESERVE);
                 if (!marketContext.canBuy || spendableEur <= 0) {
                     console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
                     await new Promise(resolve => setTimeout(resolve, 15000));
@@ -863,7 +864,7 @@ async function runBotLoop() {
                 console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Candidati: ${candidates.length} | ${marketContext.label}`);
 
                 for (const cand of candidates) {
-                    const availableNow = eurBalance - MIN_EUR_RESERVE;
+                    const availableNow = Math.min(MAX_BUY_EUR, eurBalance - MIN_EUR_RESERVE);
                     if (availableNow <= 0) break;
 
                     const minCost = exchange.markets[cand.symbol]?.limits?.cost?.min || 0;
