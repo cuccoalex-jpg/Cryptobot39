@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile su rallentamento e valutazione rimbalzo su calo.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e diagnostica ordini Kraken.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -492,7 +492,6 @@ async function evaluateBouncePotentialOnDip(symbol) {
         const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
         const rsi5m = calculateRSI(closes5m, 14);
 
-        // Segnali che suggeriscono possibilita di rimbalzo per arrivare a profitto
         const recoveringNow = curPrice >= prevClose * 0.999 || mom3.pct >= -0.15;
         const structureAlive =
             (sar5m && sar5m.isLong) ||
@@ -751,13 +750,11 @@ async function runBotLoop() {
                                 statusLabel = "TRAILING LORDO";
                             }
                         } else if (pnlGrossPct >= MIN_LOCK_PROFIT_GROSS_PCT && (!marketContext.btcTrendOk || marketContext.regime === 'SFAVOREVOLE')) {
-                            // E in utile lordo e BTC rallenta/scende: prendiamo profitto e chiudiamo
                             shouldClose = true;
                             closeReason = `INCASSO UTILE LORDO (+${pnlGrossPct.toFixed(2)}%) su debolezza BTC`;
                             statusLabel = "INCASSO UTILE";
                             isEmergency = true;
                         } else if (pnlGrossPct < 0) {
-                            // Non ha preso profitto e la coin sta scendendo: valutiamo rimbalzo o stop
                             if (pnlGrossPct <= HARD_STOP_LOSS_GROSS_PCT) {
                                 shouldClose = true;
                                 closeReason = `STOP LOSS LORDO (${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}%)`;
@@ -884,15 +881,33 @@ async function runBotLoop() {
                     const refPrice = buyBook.bestAsk > 0 ? buyBook.bestAsk : cand.curPrice;
                     const rawAmount = availableNow / refPrice;
                     const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, rawAmount));
-                    if (!formattedAmount || formattedAmount <= 0) continue;
+                    const minAmount = exchange.markets[cand.symbol]?.limits?.amount?.min || 0;
 
-                    console.log(`[MARKET BUY] ${cand.symbol} EUR ${availableNow.toFixed(2)} (Score ${cand.setup.score.toFixed(1)}) | ${cand.setup.reason}`);
+                    if (!formattedAmount || formattedAmount <= 0 || (minAmount > 0 && formattedAmount < minAmount)) {
+                        console.log(`[SKIP AMOUNT] ${cand.symbol}: qty ${formattedAmount} non valida (min ${minAmount})`);
+                        continue;
+                    }
+
+                    console.log(`[TENTO MARKET BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
 
                     try {
                         const order = await exchange.createMarketBuyOrder(cand.symbol, formattedAmount);
+                        console.log(`[RISPOSTA KRAKEN BUY] ${cand.symbol}:`, JSON.stringify({
+                            id: order?.id || null,
+                            status: order?.status || null,
+                            filled: order?.filled || 0,
+                            cost: order?.cost || 0,
+                            average: order?.average || null
+                        }));
+
+                        if (!order || (!order.id && !(order.filled > 0))) {
+                            console.log(`[ATTENZIONE BUY] ${cand.symbol}: ordine senza ID ne filled confermato`);
+                            continue;
+                        }
+
                         const execPrice = (typeof order?.average === 'number' && order.average > 0) ? order.average : refPrice;
                         const execAmount = (typeof order?.filled === 'number' && order.filled > 0) ? order.filled : formattedAmount;
-                        const spent = execAmount * execPrice;
+                        const spent = (typeof order?.cost === 'number' && order.cost > 0) ? order.cost : (execAmount * execPrice);
 
                         activePositions[cand.symbol] = {
                             entryPrice: execPrice,
@@ -906,10 +921,11 @@ async function runBotLoop() {
                         };
                         totalBalances[cand.baseCurr] = (totalBalances[cand.baseCurr] || 0) + execAmount;
                         eurBalance = Math.max(0, eurBalance - spent);
-                        lastLog = `Comprato a mercato ${cand.symbol} per EUR ${spent.toFixed(2)} (${cand.setup.reason})`;
+                        lastLog = `Comprato a mercato ${cand.symbol} per EUR ${spent.toFixed(2)} (ID: ${order.id || 'n/d'})`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
-                        console.log(`[ERRORE BUY ${cand.symbol}]:`, buyErr.message);
+                        console.log(`[ERRORE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr));
+                        lastLog = `Errore acquisto ${cand.symbol}: ${buyErr?.message || String(buyErr)}`;
                     }
                 }
             }
