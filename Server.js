@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e test invio ordine con cost/errori completi.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e invio diretto privatePostAddOrder.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -888,28 +888,30 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    const costEurRounded = Number(availableNow.toFixed(2));
-                    console.log(`[TENTO BUY COST] ${cand.symbol} | EUR ${costEurRounded.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
+                    const krakenPair = exchange.markets[cand.symbol]?.id || cand.symbol.replace('/', '');
+                    const volumeStr = exchange.amountToPrecision(cand.symbol, formattedAmount);
+                    console.log(`[TENTO PRIVATE ADD_ORDER] ${cand.symbol} (pair:${krakenPair}) | EUR ${availableNow.toFixed(2)} | vol ${volumeStr} @ ~${refPrice} | ${cand.setup.reason}`);
 
                     try {
-                        const order = await exchange.createOrder(
-                            cand.symbol,
-                            'market',
-                            'buy',
-                            formattedAmount,
-                            undefined,
-                            { cost: costEurRounded }
-                        );
-                        console.log(`[RAW KRAKEN BUY] ${cand.symbol}:`, JSON.stringify(order));
+                        const rawRes = await exchange.privatePostAddOrder({
+                            pair: krakenPair,
+                            type: 'buy',
+                            ordertype: 'market',
+                            volume: String(volumeStr)
+                        });
+                        console.log(`[PRIVATE ADD_ORDER RESPONSE] ${cand.symbol}:`, JSON.stringify(rawRes));
 
-                        if (!order || (!order.id && !(order.filled > 0))) {
-                            console.log(`[ATTENZIONE BUY] ${cand.symbol}: ordine senza ID ne filled confermato`);
+                        const txids = Array.isArray(rawRes?.result?.txid) ? rawRes.result.txid : [];
+                        const orderId = txids[0] || null;
+
+                        if (!orderId) {
+                            console.log(`[ATTENZIONE PRIVATE BUY] ${cand.symbol}: nessun txid restituito da Kraken`);
                             continue;
                         }
 
-                        const execPrice = (typeof order?.average === 'number' && order.average > 0) ? order.average : refPrice;
-                        const execAmount = (typeof order?.filled === 'number' && order.filled > 0) ? order.filled : formattedAmount;
-                        const spent = (typeof order?.cost === 'number' && order.cost > 0) ? order.cost : (execAmount * execPrice);
+                        const execPrice = refPrice;
+                        const execAmount = Number(volumeStr) || formattedAmount;
+                        const spent = execAmount * execPrice;
 
                         activePositions[cand.symbol] = {
                             entryPrice: execPrice,
@@ -923,11 +925,11 @@ async function runBotLoop() {
                         };
                         totalBalances[cand.baseCurr] = (totalBalances[cand.baseCurr] || 0) + execAmount;
                         eurBalance = Math.max(0, eurBalance - spent);
-                        lastLog = `Comprato a mercato ${cand.symbol} per EUR ${spent.toFixed(2)} (ID: ${order.id || 'n/d'})`;
+                        lastLog = `Comprato a mercato ${cand.symbol} (TXID: ${orderId})`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
                         const errDump = JSON.stringify(buyErr, Object.getOwnPropertyNames(buyErr));
-                        console.log(`[ERRORE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr), '| DETTAGLIO:', errDump);
+                        console.log(`[ERRORE PRIVATE BUY ${cand.symbol}]:`, buyErr?.message || String(buyErr), '| DETTAGLIO:', errDump);
                         lastLog = `Errore acquisto ${cand.symbol}: ${buyErr?.message || String(buyErr)}`;
                     }
                 }
