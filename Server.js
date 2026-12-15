@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e diagnostica ordini Kraken.";
+let lastLog = "Bot Kraken avviato: valori lordi, controllo BTC, incasso utile, valutazione rimbalzo e createOrder con diagnostica grezza.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -795,8 +795,8 @@ async function runBotLoop() {
                             }
 
                             const sellAmt = Number(exchange.amountToPrecision(symbol, freeAmt));
-                            const sellRes = await exchange.createMarketSellOrder(symbol, sellAmt > 0 ? sellAmt : freeAmt);
-                            console.log(`[SELL OK] ${symbol} (${closeReason}) ID: ${sellRes.id}`);
+                            const sellRes = await exchange.createOrder(symbol, 'market', 'sell', sellAmt > 0 ? sellAmt : freeAmt);
+                            console.log(`[SELL OK] ${symbol} (${closeReason}) ID: ${sellRes?.id || 'n/d'}`);
                             lastLog = `Venduto ${symbol} (${closeReason})`;
 
                             delete activePositions[symbol];
@@ -888,17 +888,11 @@ async function runBotLoop() {
                         continue;
                     }
 
-                    console.log(`[TENTO MARKET BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
+                    console.log(`[TENTO CREATE-ORDER BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ ~${refPrice} | ${cand.setup.reason}`);
 
                     try {
-                        const order = await exchange.createMarketBuyOrder(cand.symbol, formattedAmount);
-                        console.log(`[RISPOSTA KRAKEN BUY] ${cand.symbol}:`, JSON.stringify({
-                            id: order?.id || null,
-                            status: order?.status || null,
-                            filled: order?.filled || 0,
-                            cost: order?.cost || 0,
-                            average: order?.average || null
-                        }));
+                        const order = await exchange.createOrder(cand.symbol, 'market', 'buy', formattedAmount);
+                        console.log(`[RAW KRAKEN BUY] ${cand.symbol}:`, JSON.stringify(order));
 
                         if (!order || (!order.id && !(order.filled > 0))) {
                             console.log(`[ATTENZIONE BUY] ${cand.symbol}: ordine senza ID ne filled confermato`);
