@@ -15,12 +15,12 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ordini LIMIT aggressivi, uso intero saldo EUR, valori lordi, BTC, incasso utile e rimbalzo.";
+let lastLog = "Bot Kraken avviato: filtro stretto, pochi asset selezionati, ingressi selettivi, ordini LIMIT.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
 let marketContext = {
-    regime: 'LATERALE', // 'FAVOREVOLE' | 'LATERALE' | 'SFAVOREVOLE'
+    regime: 'LATERALE',
     canBuy: false,
     baseGrossTpPct: 1.45,
     btcChg1hGrossPct: 0,
@@ -31,9 +31,8 @@ let marketContext = {
 
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
-let blockedBuySymbols = {}; // Coppie che non fanno comprare: { [symbol]: timestampScadenza }
+let blockedBuySymbols = {};
 
-// Escludiamo BTC, ETH, EUR e stablecoin; le altcoin vengono scelte dinamicamente su Kraken
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
     'ETH', 'XETH',
@@ -41,22 +40,23 @@ const excludedAssets = new Set([
 ]);
 
 // Parametri operativi (TUTTE LE PERCENTUALI SONO LORDE)
-const MIN_EUR_RESERVE = 0.02;            // Riserva minima tecnica per arrotondamenti
-const LIMIT_BUY_SLIPPAGE_PCT = 0.10;     // Prezzo limit leggermente sopra bestAsk per esecuzione rapida
-const HARD_STOP_LOSS_GROSS_PCT = -1.45;  // Stop loss lordo massimo di protezione
-const DEFAULT_GROSS_TP_PCT = 1.45;       // TP lordo base di riferimento
-const MIN_LOCK_PROFIT_GROSS_PCT = 0.65;  // Utile lordo minimo per incassare quando rallenta/BTC frena
-const MAX_ALLOWED_SPREAD_PCT = 1.20;
-const MIN_BOOK_DEPTH_EUR = 30;
+const MIN_EUR_RESERVE = 0.02;
+const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
+const HARD_STOP_LOSS_GROSS_PCT = -1.35;
+const DEFAULT_GROSS_TP_PCT = 1.55;
+const MIN_LOCK_PROFIT_GROSS_PCT = 0.70;
+const MAX_ALLOWED_SPREAD_PCT = 0.65;
+const MIN_BOOK_DEPTH_EUR = 150;
 const MIN_TRACKED_POSITION_EUR = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
-const SYMBOL_STOP_COOLDOWN_MS = 15 * 60 * 1000;
-const UNBUYABLE_SYMBOL_COOLDOWN_MS = 60 * 60 * 1000; // 1 ora di esclusione automatica se non fa comprare
+const SYMBOL_STOP_COOLDOWN_MS = 30 * 60 * 1000;
+const UNBUYABLE_SYMBOL_COOLDOWN_MS = 3 * 60 * 60 * 1000;
 
-// Screening coppie EUR in movimento
-const TOP_MOVERS_TO_ANALYZE = 40;
-const MIN_RECENT_RANGE_PCT = 0.50;
-const MIN_QUOTE_VOLUME_EUR = 800;
+// Screening stretto: pochi asset, molta liquidita
+const TOP_MOVERS_TO_ANALYZE = 12;
+const MIN_RECENT_RANGE_PCT = 1.50;
+const MIN_QUOTE_VOLUME_EUR = 5000;
+const MAX_CANDIDATES_PER_CYCLE = 1;
 
 function isSymbolBlockedForBuy(symbol) {
     const exp = blockedBuySymbols[symbol];
@@ -70,7 +70,7 @@ function isSymbolBlockedForBuy(symbol) {
 
 function blockSymbolForBuy(symbol, reason) {
     blockedBuySymbols[symbol] = Date.now() + UNBUYABLE_SYMBOL_COOLDOWN_MS;
-    console.log(`[ESCLUSA BUY 60m] ${symbol}: ${reason}`);
+    console.log(`[ESCLUSA BUY 3h] ${symbol}: ${reason}`);
 }
 
 function renderOpenPositionsHtml() {
@@ -137,9 +137,9 @@ app.get('/', (req, res) => {
 
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Ordini LIMIT, Saldo Totale & Gestione Lorda</title></head>
+            <head><title>Cryptobot39 - Selezione Stretta</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Ordini LIMIT + Intero Saldo EUR + Valori Lordi + BTC + Rimbalzo) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
+                <h1>Cryptobot39 (Selezione Stretta + Ordini LIMIT + Gestione Lorda) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
                 <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
                 <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti LIMIT:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>TP Base Lordo:</b> +${marketContext.baseGrossTpPct.toFixed(2)}% | <b>Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
@@ -344,7 +344,6 @@ function calculateParabolicSAR(ohlcv, step = 0.02, maxStep = 0.2) {
     return { sar, isLong };
 }
 
-// Fibonacci usato SOLO come riferimento per leggere come sta andando il trend
 function getFibonacciTrendReference(ohlcv, lookback = 36) {
     if (!ohlcv || ohlcv.length < 8) return { trendState: 'ND', positionRatio: 0.5, upsidePct: 1.5 };
     const slice = ohlcv.slice(-Math.min(lookback, ohlcv.length));
@@ -367,19 +366,8 @@ function getFibonacciTrendReference(ohlcv, lookback = 36) {
     else if (positionRatio >= 0.382) trendState = 'MID_FIB_0.382-0.618';
     else trendState = 'LOWER_FIB_BASE';
 
-    return {
-        rangeHigh,
-        rangeLow,
-        fib0382: rangeHigh - span * 0.382,
-        fib0500: rangeHigh - span * 0.500,
-        fib0618: rangeHigh - span * 0.618,
-        positionRatio,
-        upsidePct,
-        trendState
-    };
+    return { rangeHigh, rangeLow, positionRatio, upsidePct, trendState };
 }
-
-// ================= SCREENING VELOCE DELLE COPPIE IN MOVIMENTO =================
 
 function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
     const movers = [];
@@ -401,18 +389,16 @@ function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
         }
 
         const rangePct = (high && low && low > 0) ? ((high - low) / low) * 100 : pct;
-        const activityScore = rangePct * 1.4 + pct * 1.3 + Math.min(4, quoteVol / 3500);
+        if (quoteVol < MIN_QUOTE_VOLUME_EUR) continue;
+        if (rangePct < MIN_RECENT_RANGE_PCT && pct < MIN_RECENT_RANGE_PCT) continue;
 
-        if (quoteVol >= MIN_QUOTE_VOLUME_EUR && (rangePct >= MIN_RECENT_RANGE_PCT || pct >= MIN_RECENT_RANGE_PCT)) {
-            movers.push({ symbol, activityScore, rangePct, quoteVol });
-        }
+        const activityScore = rangePct * 1.4 + pct * 1.2 + Math.min(6, quoteVol / 5000);
+        movers.push({ symbol, activityScore, rangePct, quoteVol });
     }
 
     movers.sort((a, b) => b.activityScore - a.activityScore);
     return movers.slice(0, TOP_MOVERS_TO_ANALYZE).map(m => m.symbol);
 }
-
-// ================= REGIME DI MERCATO (BITCOIN) =================
 
 async function evaluateMarketRegime() {
     const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
@@ -451,11 +437,11 @@ async function evaluateMarketRegime() {
             return {
                 regime: 'SFAVOREVOLE',
                 canBuy: false,
-                baseGrossTpPct: 1.45,
+                baseGrossTpPct: 1.55,
                 btcChg1hGrossPct: chg1hGrossPct,
                 btcChg3hGrossPct: chg3hGrossPct,
                 btcTrendOk: false,
-                label: `BTC SFAVOREVOLE (1h ${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct.toFixed(2)}%) -> NO BUY, INCASSO UTILI / VALUTO RIMBALZO`
+                label: `BTC SFAVOREVOLE (1h ${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct.toFixed(2)}%) -> NO BUY`
             };
         }
 
@@ -467,18 +453,18 @@ async function evaluateMarketRegime() {
                 btcChg1hGrossPct: chg1hGrossPct,
                 btcChg3hGrossPct: chg3hGrossPct,
                 btcTrendOk: true,
-                label: `BTC FAVOREVOLE (1h +${chg1hGrossPct.toFixed(2)}% | 3h +${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT ATTIVI, TP LORDO AMPIO`
+                label: `BTC FAVOREVOLE (1h +${chg1hGrossPct.toFixed(2)}% | 3h +${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT SELETTIVI`
             };
         }
 
         return {
             regime: 'LATERALE',
             canBuy: true,
-            baseGrossTpPct: 1.45,
+            baseGrossTpPct: 1.55,
             btcChg1hGrossPct: chg1hGrossPct,
             btcChg3hGrossPct: chg3hGrossPct,
             btcTrendOk,
-            label: `BTC LATERALE (1h ${chg1hGrossPct >= 0 ? '+' : ''}${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct >= 0 ? '+' : ''}${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT ATTIVI, TP LORDO AUTONOMO`
+            label: `BTC LATERALE (1h ${chg1hGrossPct >= 0 ? '+' : ''}${chg1hGrossPct.toFixed(2)}% | 3h ${chg3hGrossPct >= 0 ? '+' : ''}${chg3hGrossPct.toFixed(2)}%) -> BUY LIMIT SELETTIVI`
         };
     } catch (e) {
         return {
@@ -488,56 +474,37 @@ async function evaluateMarketRegime() {
             btcChg1hGrossPct: 0,
             btcChg3hGrossPct: 0,
             btcTrendOk: true,
-            label: "BTC LATERALE (fallback) -> TP LORDO AUTONOMO"
+            label: "BTC LATERALE (fallback)"
         };
     }
 }
 
-// ================= VALUTAZIONE RIMBALZO SU POSIZIONE IN CALO =================
-
 async function evaluateBouncePotentialOnDip(symbol) {
     try {
-        const [ohlcv5m, ohlcv15m] = await Promise.all([
-            exchange.fetchOHLCV(symbol, '5m', undefined, 30),
-            exchange.fetchOHLCV(symbol, '15m', undefined, 20)
+        const [ohlcv5m] = await Promise.all([
+            exchange.fetchOHLCV(symbol, '5m', undefined, 30)
         ]);
-        if (!ohlcv5m || ohlcv5m.length < 16) {
-            return { canBounce: false, reason: "Dati rimbalzo insufficienti" };
-        }
+        if (!ohlcv5m || ohlcv5m.length < 16) return { canBounce: false, reason: "Dati insufficienti" };
 
         const closes5m = ohlcv5m.map(c => c[4]);
         const curPrice = closes5m[closes5m.length - 1];
         const prevClose = closes5m[closes5m.length - 2];
         const mom3 = calculateMomentum(closes5m, 3);
-        const ema14 = calculateEMA(closes5m, 14);
         const ema25 = calculateEMA(closes5m, 25);
         const sar5m = calculateParabolicSAR(ohlcv5m, 0.02, 0.2);
         const rsi5m = calculateRSI(closes5m, 14);
 
-        const recoveringNow = curPrice >= prevClose * 0.999 || mom3.pct >= -0.15;
-        const structureAlive =
-            (sar5m && sar5m.isLong) ||
-            (ema25 && curPrice >= ema25 * 0.992) ||
-            (ema14 && curPrice >= ema14 * 0.992) ||
-            (rsi5m <= 42 && recoveringNow);
+        const recoveringNow = curPrice >= prevClose * 0.999 && mom3.pct >= -0.05;
+        const structureAlive = (sar5m && sar5m.isLong) || (ema25 && curPrice >= ema25 * 0.995);
 
-        if (structureAlive && recoveringNow && rsi5m < 75) {
-            return {
-                canBounce: true,
-                reason: `RIMBALZO POSSIBILE (RSI ${rsi5m.toFixed(0)}, Mom3 ${mom3.pct >= 0 ? '+' : ''}${mom3.pct.toFixed(2)}%, SAR ${sar5m?.isLong ? 'UP' : 'DN'})`
-            };
+        if (structureAlive && recoveringNow && rsi5m < 70) {
+            return { canBounce: true, reason: `RIMBALZO POSSIBILE (RSI ${rsi5m.toFixed(0)})` };
         }
-
-        return {
-            canBounce: false,
-            reason: `RIMBALZO DEBOLE (RSI ${rsi5m.toFixed(0)}, Mom3 ${mom3.pct >= 0 ? '+' : ''}${mom3.pct.toFixed(2)}%)`
-        };
+        return { canBounce: false, reason: `RIMBALZO DEBOLE (RSI ${rsi5m.toFixed(0)})` };
     } catch (e) {
         return { canBounce: false, reason: "Errore check rimbalzo" };
     }
 }
-
-// ================= ANALISI INDICATORI + TP LORDO DECISO DAL BOT =================
 
 function analyzeAltcoinIndicatorsAndTp(ohlcv5m, ohlcv15m, regime, baseGrossTpPct) {
     if (!ohlcv5m || ohlcv5m.length < 26 || !ohlcv15m || ohlcv15m.length < 15) {
@@ -547,13 +514,10 @@ function analyzeAltcoinIndicatorsAndTp(ohlcv5m, ohlcv15m, regime, baseGrossTpPct
     const closes5m = ohlcv5m.map(c => c[4]);
     const vols5m = ohlcv5m.map(c => c[5] || 0);
     const closes15m = ohlcv15m.map(c => c[4]);
-
     const curPrice = closes5m[closes5m.length - 1];
     if (!curPrice || curPrice <= 0) return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: "Prezzo non valido" };
 
-    // Fibonacci solo come riferimento per leggere come sta andando il trend
     const fibRef = getFibonacciTrendReference(ohlcv15m, 32);
-
     const ema7 = calculateEMA(closes5m, 7);
     const ema14 = calculateEMA(closes5m, 14);
     const ema25 = calculateEMA(closes5m, 25);
@@ -572,96 +536,70 @@ function analyzeAltcoinIndicatorsAndTp(ohlcv5m, ohlcv15m, regime, baseGrossTpPct
     const curVol = vols5m[vols5m.length - 1] || 0;
     const volRatio = avgVol > 0 ? curVol / avgVol : 1;
 
+    // Filtri rigidi anti-strappo tardivo
+    if (rsi14 < 48 || rsi14 > 66) return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: `RSI ${rsi14.toFixed(0)} fuori fascia 48-66` };
+    if (mom5.pct <= 0.15 || mom10.pct <= 0.25) return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: "Momentum insufficiente" };
+    if (!ema7 || !ema14 || !ema25 || !(ema7 > ema14 && ema14 > ema25)) return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: "EMA non allineate" };
+
     let bullSignals = 0;
     let score = 0;
 
-    if (ema7 && ema14 && ema7 > ema14) { bullSignals++; score += 2.0; }
-    if (ema25 && curPrice >= ema25) { bullSignals++; score += 1.25; }
+    if (ema7 > ema14 && ema14 > ema25) { bullSignals += 2; score += 3.0; }
     if (sma10 && sma20 && sma10 > sma20) { bullSignals++; score += 1.5; }
-    if (ema14_15m && curPrice >= ema14_15m) { bullSignals++; score += 1.25; }
+    if (ema14_15m && curPrice >= ema14_15m) { bullSignals++; score += 1.5; }
     if (sar5m && sar5m.isLong) { bullSignals++; score += 2.0; }
-    if (mom10.pct > 0.15) { bullSignals++; score += Math.min(3.0, mom10.pct * 1.5); }
-    if (mom5.pct > 0.10) { bullSignals++; score += Math.min(2.0, mom5.pct * 2.0); }
-    if (macd && (macd.isBullish || macd.bullishCross)) { bullSignals++; score += macd.bullishCross ? 2.2 : 1.4; }
-    if (rsi14 >= 42 && rsi14 <= 72) { bullSignals++; score += 1.2; }
-    if (volRatio >= 1.15) { bullSignals++; score += Math.min(2.5, volRatio * 1.1); }
+    if (mom10.pct > 0.35) { bullSignals++; score += Math.min(3.0, mom10.pct); }
+    if (mom5.pct > 0.20) { bullSignals++; score += Math.min(2.0, mom5.pct * 1.5); }
+    if (macd && macd.isBullish) { bullSignals++; score += macd.bullishCross ? 2.5 : 1.5; }
+    if (volRatio >= 1.50) { bullSignals++; score += Math.min(3.0, volRatio); }
 
-    const minSignalsRequired = regime === 'FAVOREVOLE' ? 4 : 5;
-    if (bullSignals < minSignalsRequired || rsi14 > 76) {
-        return {
-            valid: false,
-            score: 0,
-            targetGrossTpPct: baseGrossTpPct,
-            reason: `Segnali ${bullSignals}/${minSignalsRequired} | RSI ${rsi14.toFixed(0)}`
-        };
+    const minSignalsRequired = regime === 'FAVOREVOLE' ? 7 : 8;
+    if (bullSignals < minSignalsRequired) {
+        return { valid: false, score: 0, targetGrossTpPct: baseGrossTpPct, reason: `Segnali ${bullSignals}/${minSignalsRequired}` };
     }
 
-    // Il bot decide autonomamente il Take Profit LORDO in base a regime, momentum, ATR e riferimento Fib
     let decidedGrossTp = Math.max(DEFAULT_GROSS_TP_PCT, baseGrossTpPct);
-    if (bbAtr && bbAtr.atrPct > 0) {
-        decidedGrossTp = decidedGrossTp * 0.60 + bbAtr.atrPct * 1.75;
-    }
-    if (mom10.pct > 0.90) decidedGrossTp += 0.55;
-    else if (mom10.pct > 0.40) decidedGrossTp += 0.25;
+    if (bbAtr && bbAtr.atrPct > 0) decidedGrossTp = decidedGrossTp * 0.60 + bbAtr.atrPct * 1.75;
+    if (fibRef.trendState === 'HIGH_BREAK_FIB' && regime === 'FAVOREVOLE') decidedGrossTp += 0.50;
 
-    if (fibRef.trendState === 'HIGH_BREAK_FIB' && regime === 'FAVOREVOLE') {
-        decidedGrossTp += 0.65;
-    } else if (fibRef.trendState === 'MID_FIB_0.382-0.618' && regime === 'LATERALE') {
-        decidedGrossTp = Math.min(decidedGrossTp, 1.65);
-    }
-
-    const minTpFloor = regime === 'FAVOREVOLE' ? 1.45 : 1.25;
-    const maxTpCap = regime === 'FAVOREVOLE' ? 4.20 : 2.30;
+    const minTpFloor = regime === 'FAVOREVOLE' ? 1.55 : 1.35;
+    const maxTpCap = regime === 'FAVOREVOLE' ? 3.80 : 2.20;
     decidedGrossTp = Math.max(minTpFloor, Math.min(maxTpCap, Number(decidedGrossTp.toFixed(2))));
 
     return {
         valid: true,
         score,
         targetGrossTpPct: decidedGrossTp,
-        reason: `Segnali ${bullSignals} | Mom10 ${mom10.pct >= 0 ? '+' : ''}${mom10.pct.toFixed(2)}% | RSI ${rsi14.toFixed(0)} | FibRef:${fibRef.trendState} | TP Lordo +${decidedGrossTp.toFixed(2)}%`
+        reason: `Segnali ${bullSignals} | Mom10 +${mom10.pct.toFixed(2)}% | RSI ${rsi14.toFixed(0)} | Vol ${volRatio.toFixed(1)}x | TP +${decidedGrossTp.toFixed(2)}%`
     };
 }
-
-// ================= ORDER BOOK =================
 
 async function evaluateOrderBook(symbol, side = 'buy') {
     try {
         const book = await exchange.fetchOrderBook(symbol, 15);
         const bids = Array.isArray(book?.bids) ? book.bids : [];
         const asks = Array.isArray(book?.asks) ? book.asks : [];
-
         if (bids.length === 0 || asks.length === 0) return { ok: false, reason: "Book vuoto" };
 
         const bestBid = bids[0][0];
         const bestAsk = asks[0][0];
-        if (!bestBid || !bestAsk || bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid) {
-            return { ok: false, reason: "Bid/Ask non validi" };
-        }
+        if (!bestBid || !bestAsk || bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid) return { ok: false, reason: "Bid/Ask non validi" };
 
         const spreadPct = ((bestAsk - bestBid) / ((bestBid + bestAsk) / 2)) * 100;
-        if (spreadPct > MAX_ALLOWED_SPREAD_PCT) {
-            return { ok: false, bestBid, bestAsk, spreadPct, reason: `Spread ${spreadPct.toFixed(2)}%` };
-        }
+        if (spreadPct > MAX_ALLOWED_SPREAD_PCT) return { ok: false, bestBid, bestAsk, spreadPct, reason: `Spread ${spreadPct.toFixed(2)}%` };
 
         const levels = side === 'buy' ? asks.slice(0, 10) : bids.slice(0, 10);
         let depthEur = 0;
         for (const lvl of levels) {
-            if (typeof lvl[0] === 'number' && typeof lvl[1] === 'number' && lvl[0] > 0 && lvl[1] > 0) {
-                depthEur += lvl[0] * lvl[1];
-            }
+            if (typeof lvl[0] === 'number' && typeof lvl[1] === 'number' && lvl[0] > 0 && lvl[1] > 0) depthEur += lvl[0] * lvl[1];
         }
-
-        if (depthEur < MIN_BOOK_DEPTH_EUR) {
-            return { ok: false, bestBid, bestAsk, spreadPct, depthEur, reason: `Depth EUR ${depthEur.toFixed(0)}` };
-        }
+        if (depthEur < MIN_BOOK_DEPTH_EUR) return { ok: false, bestBid, bestAsk, spreadPct, depthEur, reason: `Depth EUR ${depthEur.toFixed(0)}` };
 
         return { ok: true, bestBid, bestAsk, spreadPct, depthEur };
     } catch (e) {
         return { ok: false, reason: e.message };
     }
 }
-
-// ================= CICLO PRINCIPALE =================
 
 async function runBotLoop() {
     while (true) {
@@ -687,7 +625,7 @@ async function runBotLoop() {
                 const balance = await exchange.fetchBalance();
                 let eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
 
-                // 1. Gestione posizioni aperte (tutto in termini lordi + BTC + incasso utile + valutazione rimbalzo)
+                // 1. Gestione posizioni aperte
                 const totalBalances = Object.assign({}, balance.total || {});
                 const assetKeys = Object.keys(totalBalances).filter(rawCurr => {
                     if (isExcludedAsset(rawCurr)) return false;
@@ -710,13 +648,7 @@ async function runBotLoop() {
 
                     try {
                         const totalAmt = totalBalances[rawCurr] || 0;
-                        const freeAmt =
-                            balance.free[rawCurr] ||
-                            balance.free[cleanCurr] ||
-                            balance.free[`X${cleanCurr}`] ||
-                            balance.free[`Z${cleanCurr}`] ||
-                            0;
-
+                        const freeAmt = balance.free[rawCurr] || balance.free[cleanCurr] || balance.free[`X${cleanCurr}`] || balance.free[`Z${cleanCurr}`] || 0;
                         const ticker = await exchange.fetchTicker(symbol);
                         const currentPrice = ticker.last;
 
@@ -733,10 +665,10 @@ async function runBotLoop() {
                         let targetGrossTpPct = Math.max(DEFAULT_GROSS_TP_PCT, marketContext.baseGrossTpPct);
 
                         if (activePositions[symbol]) {
-                            if (activePositions[symbol].entryPrice) entryPrice = activePositions[symbol].entryPrice;
-                            if (activePositions[symbol].time) entryTime = activePositions[symbol].time;
-                            if (typeof activePositions[symbol].peakGrossPct === 'number') peakGrossPct = activePositions[symbol].peakGrossPct;
-                            if (typeof activePositions[symbol].targetGrossTpPct === 'number') targetGrossTpPct = activePositions[symbol].targetGrossTpPct;
+                            entryPrice = activePositions[symbol].entryPrice || entryPrice;
+                            entryTime = activePositions[symbol].time || entryTime;
+                            peakGrossPct = typeof activePositions[symbol].peakGrossPct === 'number' ? activePositions[symbol].peakGrossPct : 0;
+                            targetGrossTpPct = typeof activePositions[symbol].targetGrossTpPct === 'number' ? activePositions[symbol].targetGrossTpPct : targetGrossTpPct;
                         } else {
                             try {
                                 const trades = await exchange.fetchMyTrades(symbol, undefined, 10);
@@ -751,8 +683,8 @@ async function runBotLoop() {
                         const pnlGrossPct = ((currentPrice - entryPrice) / entryPrice) * 100;
                         if (pnlGrossPct > peakGrossPct) peakGrossPct = pnlGrossPct;
 
-                        const trailArmGrossPct = Math.max(0.85, Number((targetGrossTpPct * 0.68).toFixed(2)));
-                        const trailFloorGrossPct = Math.max(0.50, Number((targetGrossTpPct * 0.42).toFixed(2)));
+                        const trailArmGrossPct = Math.max(0.90, Number((targetGrossTpPct * 0.68).toFixed(2)));
+                        const trailFloorGrossPct = Math.max(0.55, Number((targetGrossTpPct * 0.42).toFixed(2)));
                         const trailPullbackGrossPct = marketContext.regime === 'FAVOREVOLE' ? 0.45 : 0.30;
 
                         let shouldClose = false;
@@ -762,70 +694,50 @@ async function runBotLoop() {
 
                         if (pnlGrossPct >= targetGrossTpPct) {
                             shouldClose = true;
-                            closeReason = `TP LORDO RAGGIUNTO (+${targetGrossTpPct.toFixed(2)}%)`;
+                            closeReason = `TP LORDO (+${targetGrossTpPct.toFixed(2)}%)`;
                             statusLabel = "TP LORDO OK";
-                        } else if (peakGrossPct >= trailArmGrossPct) {
-                            const stopTrail = Math.max(trailFloorGrossPct, peakGrossPct - trailPullbackGrossPct);
-                            if (pnlGrossPct <= stopTrail) {
-                                shouldClose = true;
-                                closeReason = `TRAILING LORDO (picco +${peakGrossPct.toFixed(2)}%)`;
-                                statusLabel = "TRAILING LORDO";
-                            }
+                        } else if (peakGrossPct >= trailArmGrossPct && pnlGrossPct <= Math.max(trailFloorGrossPct, peakGrossPct - trailPullbackGrossPct)) {
+                            shouldClose = true;
+                            closeReason = `TRAILING LORDO (picco +${peakGrossPct.toFixed(2)}%)`;
+                            statusLabel = "TRAILING LORDO";
                         } else if (pnlGrossPct >= MIN_LOCK_PROFIT_GROSS_PCT && (!marketContext.btcTrendOk || marketContext.regime === 'SFAVOREVOLE')) {
                             shouldClose = true;
-                            closeReason = `INCASSO UTILE LORDO (+${pnlGrossPct.toFixed(2)}%) su debolezza BTC`;
+                            closeReason = `INCASSO UTILE (+${pnlGrossPct.toFixed(2)}%)`;
                             statusLabel = "INCASSO UTILE";
                             isEmergency = true;
                         } else if (pnlGrossPct < 0) {
                             if (pnlGrossPct <= HARD_STOP_LOSS_GROSS_PCT) {
                                 shouldClose = true;
-                                closeReason = `STOP LOSS LORDO (${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}%)`;
+                                closeReason = `STOP LOSS (${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}%)`;
                                 statusLabel = "STOP LOSS";
                                 isEmergency = true;
                             } else {
                                 const bounceEval = await evaluateBouncePotentialOnDip(symbol);
                                 if (bounceEval.canBounce && marketContext.regime !== 'SFAVOREVOLE') {
-                                    statusLabel = `ATTENDO RIMBALZO (${pnlGrossPct.toFixed(2)}%)`;
-                                    console.log(`[RIMBALZO IN VALUTAZIONE] ${symbol}: ${bounceEval.reason}`);
+                                    statusLabel = `RIMBALZO (${pnlGrossPct.toFixed(2)}%)`;
                                 } else {
                                     shouldClose = true;
-                                    closeReason = `CALO SENZA RIMBALZO (${pnlGrossPct.toFixed(2)}% lordo) - ${bounceEval.reason}`;
+                                    closeReason = `CALO SENZA RIMBALZO (${pnlGrossPct.toFixed(2)}%)`;
                                     statusLabel = "CHIUSURA CALO";
                                     isEmergency = true;
                                 }
                             }
                         } else {
-                            statusLabel = pnlGrossPct > 0 ? `IN UTILE LORDO +${pnlGrossPct.toFixed(2)}%` : `IN PARI`;
+                            statusLabel = pnlGrossPct > 0 ? `UTILE +${pnlGrossPct.toFixed(2)}%` : "PARI";
                         }
 
-                        activePositions[symbol] = {
-                            entryPrice,
-                            currentPrice,
-                            amount: freeAmt,
-                            pnlGrossPct,
-                            peakGrossPct,
-                            targetGrossTpPct,
-                            exitDecision: statusLabel,
-                            time: entryTime
-                        };
+                        activePositions[symbol] = { entryPrice, currentPrice, amount: freeAmt, pnlGrossPct, peakGrossPct, targetGrossTpPct, exitDecision: statusLabel, time: entryTime };
 
                         if (shouldClose) {
                             const sellBook = await evaluateOrderBook(symbol, 'sell');
-                            if (!sellBook.ok && !isEmergency) {
-                                console.log(`[SELL ATTESA BOOK] ${symbol}: ${sellBook.reason}`);
-                                continue;
-                            }
-
+                            if (!sellBook.ok && !isEmergency) continue;
                             const sellAmt = Number(exchange.amountToPrecision(symbol, freeAmt));
                             const sellRes = await exchange.createOrder(symbol, 'market', 'sell', sellAmt > 0 ? sellAmt : freeAmt);
                             console.log(`[SELL OK] ${symbol} (${closeReason}) ID: ${sellRes?.id || 'n/d'}`);
                             lastLog = `Venduto ${symbol} (${closeReason})`;
-
                             delete activePositions[symbol];
                             totalBalances[cleanCurr] = 0;
-                            if (isEmergency && pnlGrossPct <= HARD_STOP_LOSS_GROSS_PCT) {
-                                stoppedSymbolsCooldown[symbol] = Date.now() + SYMBOL_STOP_COOLDOWN_MS;
-                            }
+                            if (isEmergency && pnlGrossPct <= HARD_STOP_LOSS_GROSS_PCT) stoppedSymbolsCooldown[symbol] = Date.now() + SYMBOL_STOP_COOLDOWN_MS;
                             await new Promise(resolve => setTimeout(resolve, 2000));
                         }
                     } catch (errAsset) {
@@ -837,13 +749,9 @@ async function runBotLoop() {
                     if (!trackedSet.has(symKey)) delete activePositions[symKey];
                 }
 
-                // 2. Screening rapido via fetchTickers per analizzare solo chi si muove (escludendo coppie bloccate)
+                // 2. Screening stretto
                 let tickersMap = {};
-                try {
-                    tickersMap = await exchange.fetchTickers(allEurAltSymbols);
-                } catch (tErr) {
-                    tickersMap = {};
-                }
+                try { tickersMap = await exchange.fetchTickers(allEurAltSymbols); } catch (tErr) { tickersMap = {}; }
 
                 const moversToScan = selectActiveMoversFromTickers(allEurAltSymbols, tickersMap);
                 activeMoversCount = moversToScan.length;
@@ -872,30 +780,25 @@ async function runBotLoop() {
                         const heldAmt = Object.keys(totalBalances)
                             .filter(k => normalizeAssetCode(k) === baseCurr)
                             .reduce((sum, k) => sum + (totalBalances[k] || 0), 0);
-
                         if (isMeaningfulHolding(heldAmt, curPrice)) continue;
 
                         const setup = analyzeAltcoinIndicatorsAndTp(ohlcv5m, ohlcv15m, marketContext.regime, marketContext.baseGrossTpPct);
-                        if (setup.valid) {
-                            candidates.push({ symbol, baseCurr, curPrice, setup });
-                        }
+                        if (setup.valid) candidates.push({ symbol, baseCurr, curPrice, setup });
                     } catch (e) {}
                 }
 
                 candidates.sort((a, b) => b.setup.score - a.setup.score);
-                console.log(`[${now}] EUR disp: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Candidati: ${candidates.length} | ${marketContext.label}`);
+                const selectedCandidates = candidates.slice(0, MAX_CANDIDATES_PER_CYCLE);
+                console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | Selezionati: ${selectedCandidates.length} | ${marketContext.label}`);
 
-                for (const cand of candidates) {
+                for (const cand of selectedCandidates) {
                     if (isSymbolBlockedForBuy(cand.symbol)) continue;
 
                     const availableNow = eurBalance - MIN_EUR_RESERVE;
                     if (availableNow <= 0) break;
 
                     const minCost = exchange.markets[cand.symbol]?.limits?.cost?.min || 0;
-                    if (minCost > 0 && availableNow < minCost) {
-                        console.log(`[SKIP MIN COST] ${cand.symbol}: disponibili EUR ${availableNow.toFixed(2)} < min ${minCost}`);
-                        continue;
-                    }
+                    if (minCost > 0 && availableNow < minCost) continue;
 
                     const buyBook = await evaluateOrderBook(cand.symbol, 'buy');
                     if (!buyBook.ok) {
@@ -910,46 +813,35 @@ async function runBotLoop() {
                     const rawAmount = availableNow / limitPrice;
                     const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, rawAmount));
                     const minAmount = exchange.markets[cand.symbol]?.limits?.amount?.min || 0;
-
-                    if (!formattedAmount || formattedAmount <= 0 || (minAmount > 0 && formattedAmount < minAmount)) {
-                        console.log(`[SKIP AMOUNT] ${cand.symbol}: qty ${formattedAmount} non valida (min ${minAmount})`);
-                        continue;
-                    }
+                    if (!formattedAmount || formattedAmount <= 0 || (minAmount > 0 && formattedAmount < minAmount)) continue;
 
                     console.log(`[TENTO LIMIT BUY] ${cand.symbol} | EUR ${availableNow.toFixed(2)} | qty ${formattedAmount} @ limit ${limitPrice} | ${cand.setup.reason}`);
 
                     try {
                         const orderRes = await exchange.createOrder(cand.symbol, 'limit', 'buy', formattedAmount, limitPrice);
-                        console.log(`[LIMIT BUY RESPONSE] ${cand.symbol}:`, JSON.stringify(orderRes));
-
                         const orderId = orderRes?.id || null;
                         if (!orderId) {
-                            blockSymbolForBuy(cand.symbol, 'nessun orderId restituito su limit buy');
+                            blockSymbolForBuy(cand.symbol, 'nessun orderId');
                             continue;
                         }
 
                         await new Promise(resolve => setTimeout(resolve, 2500));
                         let finalOrder = orderRes;
-                        try {
-                            finalOrder = await exchange.fetchOrder(orderId, cand.symbol);
-                        } catch (fetchOrdErr) {}
+                        try { finalOrder = await exchange.fetchOrder(orderId, cand.symbol); } catch (e) {}
 
                         const filledAmt = typeof finalOrder?.filled === 'number' && finalOrder.filled > 0
                             ? finalOrder.filled
                             : (finalOrder?.status === 'closed' ? formattedAmount : 0);
 
                         if (filledAmt <= 0 && finalOrder?.status === 'open') {
-                            try {
-                                await exchange.cancelOrder(orderId, cand.symbol);
-                            } catch (cancelErr) {}
-                            console.log(`[LIMIT NON ESEGUITO SUBITO] ${cand.symbol}: ordine cancellato per passare ad altra coppia`);
+                            try { await exchange.cancelOrder(orderId, cand.symbol); } catch (e) {}
                             continue;
                         }
 
                         const execAmount = filledAmt > 0 ? filledAmt : formattedAmount;
                         const execPrice = (typeof finalOrder?.average === 'number' && finalOrder.average > 0)
                             ? finalOrder.average
-                            : ((typeof finalOrder?.price === 'number' && finalOrder.price > 0) ? finalOrder.price : limitPrice);
+                            : limitPrice;
                         const spent = execAmount * execPrice;
 
                         activePositions[cand.symbol] = {
@@ -959,32 +851,28 @@ async function runBotLoop() {
                             pnlGrossPct: 0,
                             peakGrossPct: 0,
                             targetGrossTpPct: cand.setup.targetGrossTpPct,
-                            exitDecision: `${marketContext.regime} (TP Lordo +${cand.setup.targetGrossTpPct.toFixed(2)}%)`,
+                            exitDecision: `${marketContext.regime} (TP +${cand.setup.targetGrossTpPct.toFixed(2)}%)`,
                             time: Date.now()
                         };
                         totalBalances[cand.baseCurr] = (totalBalances[cand.baseCurr] || 0) + execAmount;
                         eurBalance = Math.max(0, eurBalance - spent);
-                        lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice} (ID: ${orderId})`;
+                        lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice}`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
                     } catch (buyErr) {
                         const errMsg = buyErr?.message || String(buyErr);
                         console.log(`[ERRORE LIMIT BUY ${cand.symbol}]:`, errMsg);
                         blockSymbolForBuy(cand.symbol, errMsg);
-                        lastLog = `Esclusa temporaneamente ${cand.symbol}: ${errMsg}`;
                     }
                 }
             }
         } catch (err) {
             console.log("Errore ciclo principale:", err.message);
         }
-
         await new Promise(resolve => setTimeout(resolve, 15000));
     }
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Ordini LIMIT + Intero Saldo EUR in ascolto sulla porta ${PORT}`);
-    setTimeout(() => {
-        runBotLoop();
-    }, 3000);
-}); 
+    console.log(`Server Selezione Stretta in ascolto sulla porta ${PORT}`);
+    setTimeout(() => runBotLoop(), 3000);
+});
