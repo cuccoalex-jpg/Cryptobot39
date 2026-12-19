@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ordini LIMIT, saldo EUR totale, valori lordi, valutazione 15m/1h senza blocco RSI su HOLD_DIP, cooldown anti-churning.";
+let lastLog = "Bot Kraken avviato: ordini LIMIT, lettura saldo EUR/ZEUR robusta, valori lordi, valutazione 15m/1h, cooldown anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -62,6 +62,47 @@ const TOP_MOVERS_TO_ANALYZE = 14;
 const MIN_RECENT_RANGE_PCT = 1.35;
 const MIN_QUOTE_VOLUME_EUR = 4000;
 const MAX_CANDIDATES_PER_CYCLE = 1;
+
+function toNum(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+}
+
+function extractEurBalances(balance) {
+    const freeMap = balance?.free || {};
+    const usedMap = balance?.used || {};
+    const totalMap = balance?.total || {};
+    const infoMap = balance?.info || {};
+
+    const freeCandidates = [
+        freeMap['EUR'],
+        freeMap['ZEUR'],
+        balance?.['EUR']?.free,
+        balance?.['ZEUR']?.free,
+    ].map(toNum);
+
+    const totalCandidates = [
+        totalMap['EUR'],
+        totalMap['ZEUR'],
+        infoMap['ZEUR'],
+        infoMap['EUR'],
+        balance?.['EUR']?.total,
+        balance?.['ZEUR']?.total,
+    ].map(toNum);
+
+    const usedCandidates = [
+        usedMap['EUR'],
+        usedMap['ZEUR'],
+        balance?.['EUR']?.used,
+        balance?.['ZEUR']?.used,
+    ].map(toNum);
+
+    const freeEur = Math.max(0, ...freeCandidates);
+    const totalEur = Math.max(freeEur, ...totalCandidates);
+    const usedEur = Math.max(0, ...usedCandidates, Math.max(0, totalEur - freeEur));
+
+    return { freeEur, usedEur, totalEur };
+}
 
 function isSymbolBlockedForBuy(symbol) {
     const exp = blockedBuySymbols[symbol];
@@ -113,7 +154,7 @@ function clearSpreadSkip(symbol) {
 function renderOpenPositionsHtml() {
     const entries = Object.entries(activePositions);
     if (entries.length === 0) {
-        return `<p>Nessuna posizione aperta sopra EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)}.</p>`;
+        return `<p>Nessuna posizione aperta.</p>`;
     }
 
     const rows = entries.map(([sym, pos]) => {
@@ -148,20 +189,12 @@ app.get('/', (req, res) => {
         ? '#4ade80'
         : (marketContext.regime === 'LATERALE' ? '#facc15' : '#f87171');
 
-    const excludedList = Object.keys(blockedBuySymbols).filter(s => isSymbolBlockedForBuy(s));
-    const cooldownList = Object.keys(stoppedSymbolsCooldown).filter(s => isInCooldown(s));
-
     res.send(`
         <html>
-            <head><title>Cryptobot39 - Valutazione 15m/1h</title></head>
+            <head><title>Cryptobot39</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h1>Cryptobot39 (Valutazione 15m/1h + Ordini LIMIT + Gestione Lorda) - ${botRunning ? 'ATTIVO' : 'FERMO'}</h1>
-                <p style="font-size:18px;color:${color};"><b>${marketContext.label}</b></p>
-                <p><b>Ultima attivita:</b> ${lastLog}</p>
-                <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti LIMIT:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>Hard Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
-                <p><b>Coppie escluse temporaneamente:</b> ${excludedList.length > 0 ? excludedList.join(', ') : 'Nessuna'}</p>
-                <p><b>Coppie in cooldown post-vendita:</b> ${cooldownList.length > 0 ? cooldownList.join(', ') : 'Nessuna'}</p>
-                <h3>Posizioni & TP Lordo</h3>
+                <h2>Posizioni & TP Lordo</h2>
+                <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'}</p>
                 ${renderOpenPositionsHtml()}
             </body>
         </html>
@@ -419,7 +452,6 @@ async function evaluatePositionAutonomously(symbol, currentPrice, entryPrice, pn
     if (sar1h && sar1h.isLong && mom1h.pct > 0.2) dynamicTpGrossPct += 0.40;
     dynamicTpGrossPct = Math.max(1.35, Math.min(regime === 'FAVOREVOLE' ? 4.20 : 2.60, Number(dynamicTpGrossPct.toFixed(2))));
 
-    // 1. Stop duro o rottura chiara su 15m/1h -> vendita immediata
     const broke15mSupport = support15m > 0 && currentPrice < support15m * 0.996;
     const broke1hSupport = support1h > 0 && currentPrice < support1h * 0.995;
     const h1Broken = ema25_1h && currentPrice < ema25_1h * 0.990 && sar1h && !sar1h.isLong && mom1h.pct < -0.4;
@@ -437,7 +469,6 @@ async function evaluatePositionAutonomously(symbol, currentPrice, entryPrice, pn
         };
     }
 
-    // 2. Valutazione rimbalzo su 15m e 1h (nessun blocco RSI su HOLD_DIP; book solo come controllo anti-trappola)
     if (pnlGrossPct < 0) {
         const strongBuyPressure = bidAskRatio >= 1.25;
         const structure15mOk = (sar15m && sar15m.isLong) || (ema25_15m && currentPrice >= ema25_15m * 0.993) || (macd15m && macd15m.isBullish) || strongBuyPressure;
@@ -611,8 +642,8 @@ async function runBotLoop() {
                 scannedSymbolsCount = allEurAltSymbols.length;
                 marketContext = await evaluateMarketRegime();
 
-                const balance = await exchange.fetchBalance();
-                let eurBalance = balance.free['EUR'] || balance.free['ZEUR'] || 0;
+                let balance = await exchange.fetchBalance();
+                let { freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance);
                 const totalBalances = Object.assign({}, balance.total || {});
 
                 const assetKeys = Object.keys(totalBalances).filter(rawCurr => {
@@ -635,7 +666,7 @@ async function runBotLoop() {
 
                     try {
                         const totalAmt = totalBalances[rawCurr] || 0;
-                        const freeAmt = balance.free[rawCurr] || balance.free[cleanCurr] || balance.free[`X${cleanCurr}`] || balance.free[`Z${cleanCurr}`] || 0;
+                        const freeAmt = balance.free?.[rawCurr] || balance.free?.[cleanCurr] || balance.free?.[`X${cleanCurr}`] || balance.free?.[`Z${cleanCurr}`] || 0;
                         const ticker = await exchange.fetchTicker(symbol);
                         const currentPrice = ticker.last;
 
@@ -724,6 +755,8 @@ async function runBotLoop() {
                             totalBalances[cleanCurr] = 0;
                             setSymbolCooldown(symbol, isEmergency ? SYMBOL_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, closeReason);
                             await new Promise(resolve => setTimeout(resolve, 2000));
+                            balance = await exchange.fetchBalance();
+                            ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
                         }
                     } catch (errAsset) {
                         console.log(`Errore posizione ${symbol}:`, errAsset.message);
@@ -741,8 +774,9 @@ async function runBotLoop() {
                 activeMoversCount = moversToScan.length;
 
                 const spendableEur = eurBalance - MIN_EUR_RESERVE;
+                console.log(`[${now}] EUR free: ${eurBalance.toFixed(2)} (used: ${usedEur.toFixed(2)}, tot: ${totalEur.toFixed(2)}) | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
+
                 if (!marketContext.canBuy || spendableEur <= 0) {
-                    console.log(`[${now}] EUR: ${eurBalance.toFixed(2)} | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
                     await new Promise(resolve => setTimeout(resolve, 15000));
                     continue;
                 }
@@ -814,12 +848,13 @@ async function runBotLoop() {
 
                         if (filledAmt <= 0 && finalOrder?.status === 'open') {
                             try { await exchange.cancelOrder(orderId, cand.symbol); } catch (e) {}
+                            balance = await exchange.fetchBalance();
+                            ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
                             continue;
                         }
 
                         const execAmount = filledAmt > 0 ? filledAmt : formattedAmount;
                         const execPrice = (typeof finalOrder?.average === 'number' && finalOrder.average > 0) ? finalOrder.average : limitPrice;
-                        const spent = execAmount * execPrice;
 
                         activePositions[cand.symbol] = {
                             entryPrice: execPrice,
@@ -833,9 +868,10 @@ async function runBotLoop() {
                             time: Date.now()
                         };
                         totalBalances[cand.baseCurr] = (totalBalances[cand.baseCurr] || 0) + execAmount;
-                        eurBalance = Math.max(0, eurBalance - spent);
                         lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice}`;
                         await new Promise(resolve => setTimeout(resolve, 2000));
+                        balance = await exchange.fetchBalance();
+                        ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
                     } catch (buyErr) {
                         const errMsg = buyErr?.message || String(buyErr);
                         console.log(`[ERRORE LIMIT BUY ${cand.symbol}]:`, errMsg);
