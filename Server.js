@@ -22,7 +22,7 @@ let activeMoversCount = 0;
 let marketContext = {
     regime: 'LATERALE',
     canBuy: false,
-    baseGrossTpPct: 1.50,
+    baseGrossTpPct: 1.80,
     btcChg1hGrossPct: 0,
     btcChg3hGrossPct: 0,
     btcTrendOk: false,
@@ -41,13 +41,13 @@ const excludedAssets = new Set([
 ]);
 
 // ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE =================
-const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 0.60);
+const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
-const MIN_GROSS_TP_FLOOR_PCT = 1.25;
+const MIN_GROSS_TP_FLOOR_PCT = 1.80;
 
-// Trailing TP: si arma a +1.15% e vende se ritraccia di 0.35% dal picco
-const TRAILING_ARM_GROSS_PCT = 1.15;
-const TRAILING_STEP_PCT = 0.35;
+// Trailing TP: si arma a +1.75% e vende se ritraccia di 0.40% dal picco
+const TRAILING_ARM_GROSS_PCT = 1.75;
+const TRAILING_STEP_PCT = 0.40;
 
 const FIXED_SL_GROSS_PCT = -2.40;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
@@ -98,7 +98,7 @@ function isMeaningfulHolding(amount, priceEur) {
 }
 
 function computeRequiredGrossTpPct(spreadPct = 0.25) {
-    const fee = Number.isFinite(EST_FEE_ROUNDTRIP_PCT) ? EST_FEE_ROUNDTRIP_PCT : 0.60;
+    const fee = Number.isFinite(EST_FEE_ROUNDTRIP_PCT) ? EST_FEE_ROUNDTRIP_PCT : 1.20;
     const net = Number.isFinite(MIN_NET_PROFIT_PCT) ? MIN_NET_PROFIT_PCT : 0.35;
     const req = fee + net + Math.max(0, spreadPct);
     return Math.max(MIN_GROSS_TP_FLOOR_PCT, Number(req.toFixed(2)));
@@ -773,6 +773,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Trailing TP in ascolto sulla porta ${PORT}`);
+    console.log(`Server Trailing TP (1.80% floor) in ascolto sulla porta ${PORT}`);
     setTimeout(() => runBotLoop(), 3000);
 });
