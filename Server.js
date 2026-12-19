@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ingresso originale 5m/15m, TP netto + uscita LIMIT, cooldown anti-churning.";
+let lastLog = "Bot Kraken avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -2.40%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -40,12 +40,18 @@ const excludedAssets = new Set([
     'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'ZUSD'
 ]);
 
-// ================= PARAMETRI NETTI & INGRESSO ORIGINALE =================
+// ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE =================
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 0.60);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
 const MIN_GROSS_TP_FLOOR_PCT = 1.25;
-const FIXED_SL_GROSS_PCT = -1.60;
+
+// Trailing TP: si arma a +1.15% e vende se ritraccia di 0.35% dal picco
+const TRAILING_ARM_GROSS_PCT = 1.15;
+const TRAILING_STEP_PCT = 0.35;
+
+const FIXED_SL_GROSS_PCT = -2.40;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
+const LIMIT_SELL_WAIT_MS = 12000;
 
 const MIN_EUR_RESERVE = 0.02;
 const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
@@ -211,7 +217,7 @@ app.get('/', (req, res) => {
             <head><title>Cryptobot39</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
                 <h2>Posizioni & TP Lordo</h2>
-                <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'} | TP min: +${tpFloor.toFixed(2)}% | SL: ${FIXED_SL_GROSS_PCT.toFixed(2)}%</p>
+                <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'} | TP min: +${tpFloor.toFixed(2)}% | Trail: +${TRAILING_ARM_GROSS_PCT.toFixed(2)}% (-${TRAILING_STEP_PCT.toFixed(2)}%) | SL: ${FIXED_SL_GROSS_PCT.toFixed(2)}%</p>
                 ${renderOpenPositionsHtml()}
             </body>
         </html>
@@ -223,6 +229,8 @@ app.get('/api/positions', (req, res) => {
         success: true,
         estFeeRoundtripPct: EST_FEE_ROUNDTRIP_PCT,
         minNetProfitPct: MIN_NET_PROFIT_PCT,
+        trailingArmGrossPct: TRAILING_ARM_GROSS_PCT,
+        trailingStepPct: TRAILING_STEP_PCT,
         fixedSlGrossPct: FIXED_SL_GROSS_PCT,
         lastLog,
         marketContext,
@@ -230,6 +238,48 @@ app.get('/api/positions', (req, res) => {
         blockedBuySymbols,
         assetCooldowns
     });
+});
+
+app.post('/api/adopt', async (req, res) => {
+    try {
+        const { symbol, entryPrice, targetGrossTpPct } = req.body || {};
+        if (!symbol || !Number(entryPrice) || Number(entryPrice) <= 0) {
+            return res.status(400).json({ success: false, error: 'Serve symbol (es. SC/EUR) e entryPrice > 0' });
+        }
+        await exchange.loadMarkets();
+        const normSym = String(symbol).toUpperCase();
+        const base = normalizeAssetCode(normSym.split('/')[0]);
+        const balance = await exchange.fetchBalance();
+        const freeAmt = toNum(
+            balance.free?.[base] ??
+            balance.free?.[normSym.split('/')[0]] ??
+            balance.free?.[`X${base}`] ??
+            balance.total?.[base]
+        );
+        const ticker = await exchange.fetchTicker(normSym);
+        const currentPrice = toNum(ticker?.last) || Number(entryPrice);
+        const pnlGrossPct = ((currentPrice - Number(entryPrice)) / Number(entryPrice)) * 100;
+
+        delete assetCooldowns[base];
+        delete blockedBuySymbols[normSym];
+
+        activePositions[normSym] = {
+            entryPrice: Number(entryPrice),
+            currentPrice,
+            amount: freeAmt,
+            pnlGrossPct,
+            peakPnlPct: Math.max(0, pnlGrossPct),
+            trailingArmed: pnlGrossPct >= TRAILING_ARM_GROSS_PCT,
+            targetGrossTpPct: Number(targetGrossTpPct) || computeRequiredGrossTpPct(0.25),
+            stopLossGrossPct: FIXED_SL_GROSS_PCT,
+            time: Date.now()
+        };
+
+        lastLog = `Adottata posizione ${normSym} @ ${entryPrice}`;
+        res.json({ success: true, position: activePositions[normSym] });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
 });
 
 app.post('/api/toggle', (req, res) => {
@@ -377,30 +427,34 @@ async function evaluateOrderBook(symbol, side = 'buy', trackSpread = false) {
     }
 }
 
-// ================= USCITA LIMIT CON FALLBACK MARKET SOLO SU SL =================
+// ================= USCITA LIMIT PAZIENTE (MARKET SOLO SU STOP LOSS) =================
 
 async function sellPosition(symbol, freeAmt, isStopLoss) {
     const sellAmt = Number(exchange.amountToPrecision(symbol, freeAmt));
     const amt = sellAmt > 0 ? sellAmt : freeAmt;
-    if (!isStopLoss) {
-        try {
-            const book = await evaluateOrderBook(symbol, 'sell', false);
-            const limitSellPrice = book.ok && book.bestBid > 0
-                ? Number(exchange.priceToPrecision(symbol, book.bestBid * (1 - LIMIT_SELL_SLIPPAGE_PCT / 100)))
-                : null;
-            if (limitSellPrice && limitSellPrice > 0) {
-                const order = await exchange.createOrder(symbol, 'limit', 'sell', amt, limitSellPrice);
-                await new Promise(r => setTimeout(r, 4000));
-                let finalOrder = order;
-                try { finalOrder = await exchange.fetchOrder(order.id, symbol); } catch (e) {}
-                if (finalOrder?.status === 'closed' || toNum(finalOrder?.filled) >= amt * 0.95) {
-                    return finalOrder;
-                }
-                try { await exchange.cancelOrder(order.id, symbol); } catch (e) {}
-            }
-        } catch (e) {}
+
+    if (isStopLoss) {
+        return await exchange.createOrder(symbol, 'market', 'sell', amt);
     }
-    return await exchange.createOrder(symbol, 'market', 'sell', amt);
+
+    try {
+        const book = await evaluateOrderBook(symbol, 'sell', false);
+        const targetPrice = book.ok && book.bestBid > 0
+            ? Number(exchange.priceToPrecision(symbol, book.bestBid * (1 - LIMIT_SELL_SLIPPAGE_PCT / 100)))
+            : null;
+        if (targetPrice && targetPrice > 0) {
+            const order = await exchange.createOrder(symbol, 'limit', 'sell', amt, targetPrice);
+            await new Promise(r => setTimeout(r, LIMIT_SELL_WAIT_MS));
+            let finalOrder = order;
+            try { finalOrder = await exchange.fetchOrder(order.id, symbol); } catch (e) {}
+            if (finalOrder?.status === 'closed' || toNum(finalOrder?.filled) >= amt * 0.95) {
+                return finalOrder;
+            }
+            try { await exchange.cancelOrder(order.id, symbol); } catch (e) {}
+            return null;
+        }
+    } catch (e) {}
+    return null;
 }
 
 // ================= SCREENING & REGIME ORIGINALE =================
@@ -571,8 +625,13 @@ async function runBotLoop() {
                         const pnlGrossPct = ((currentPrice - entryPrice) / entryPrice) * 100;
                         const heldSeconds = (Date.now() - entryTime) / 1000;
 
+                        const prevPeak = toNum(activePositions[symbol]?.peakPnlPct);
+                        const peakPnlPct = Math.max(prevPeak, pnlGrossPct);
+                        const trailingArmed = Boolean(activePositions[symbol]?.trailingArmed) || peakPnlPct >= TRAILING_ARM_GROSS_PCT;
+
                         activePositions[symbol] = {
                             entryPrice, currentPrice, amount: freeAmt, pnlGrossPct,
+                            peakPnlPct, trailingArmed,
                             targetGrossTpPct, stopLossGrossPct: FIXED_SL_GROSS_PCT, time: entryTime
                         };
 
@@ -580,24 +639,31 @@ async function runBotLoop() {
                         let isStopLoss = false;
                         let reason = '';
 
-                        if (pnlGrossPct >= targetGrossTpPct && heldSeconds >= MIN_HOLD_SECONDS_FOR_TP) {
-                            shouldSell = true;
-                            reason = `TP LORDO (+${targetGrossTpPct.toFixed(2)}%)`;
-                        } else if (pnlGrossPct <= FIXED_SL_GROSS_PCT) {
+                        if (pnlGrossPct <= FIXED_SL_GROSS_PCT) {
                             shouldSell = true;
                             isStopLoss = true;
                             reason = `STOP LOSS (${FIXED_SL_GROSS_PCT.toFixed(2)}%)`;
+                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && trailingArmed && pnlGrossPct <= (peakPnlPct - TRAILING_STEP_PCT) && pnlGrossPct >= (EST_FEE_ROUNDTRIP_PCT + 0.15)) {
+                            shouldSell = true;
+                            reason = `TRAILING TP (picco +${peakPnlPct.toFixed(2)}%, uscita +${pnlGrossPct.toFixed(2)}%)`;
+                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && pnlGrossPct >= targetGrossTpPct + 0.40) {
+                            shouldSell = true;
+                            reason = `TP FORTE (+${pnlGrossPct.toFixed(2)}%)`;
                         }
 
                         if (shouldSell) {
                             const sellRes = await sellPosition(symbol, freeAmt, isStopLoss);
-                            console.log(`[SELL OK] ${symbol} (${reason}) PnL ${pnlGrossPct.toFixed(2)}% ID: ${sellRes?.id || 'n/d'}`);
-                            lastLog = `Venduto ${symbol} (${reason})`;
-                            delete activePositions[symbol];
-                            setAssetCooldown(cleanCurr, isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, reason);
-                            await new Promise(r => setTimeout(r, 1500));
-                            balance = await exchange.fetchBalance();
-                            ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
+                            if (sellRes) {
+                                console.log(`[SELL OK] ${symbol} (${reason}) PnL ${pnlGrossPct.toFixed(2)}% ID: ${sellRes?.id || 'n/d'}`);
+                                lastLog = `Venduto ${symbol} (${reason})`;
+                                delete activePositions[symbol];
+                                setAssetCooldown(cleanCurr, isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, reason);
+                                await new Promise(r => setTimeout(r, 1500));
+                                balance = await exchange.fetchBalance();
+                                ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
+                            } else {
+                                console.log(`[SELL RETRY] ${symbol}: limit non eseguito, riprovo al prossimo ciclo`);
+                            }
                         }
                     } catch (errAsset) {
                         console.log(`Errore posizione ${symbol}:`, errAsset.message);
@@ -685,7 +751,8 @@ async function runBotLoop() {
 
                         activePositions[cand.symbol] = {
                             entryPrice: execPrice, currentPrice: execPrice, amount: execAmount,
-                            pnlGrossPct: 0, targetGrossTpPct, stopLossGrossPct: FIXED_SL_GROSS_PCT, time: Date.now()
+                            pnlGrossPct: 0, peakPnlPct: 0, trailingArmed: false,
+                            targetGrossTpPct, stopLossGrossPct: FIXED_SL_GROSS_PCT, time: Date.now()
                         };
                         lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice} (TP +${targetGrossTpPct.toFixed(2)}%)`;
                         console.log(`[BUY OK] ${cand.symbol} amt=${execAmount} @ ${execPrice} | TP +${targetGrossTpPct.toFixed(2)}%`);
@@ -706,6 +773,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Riallineato in ascolto sulla porta ${PORT}`);
+    console.log(`Server Trailing TP in ascolto sulla porta ${PORT}`);
     setTimeout(() => runBotLoop(), 3000);
 });
