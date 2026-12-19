@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ordini LIMIT, saldo EUR totale, valori lordi, BTC, valutazione 15m/1h e stop su rottura livelli.";
+let lastLog = "Bot Kraken avviato: ordini LIMIT, saldo EUR totale, valori lordi, valutazione 15m/1h senza blocco RSI su HOLD_DIP, cooldown anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -32,6 +32,7 @@ let marketContext = {
 let activePositions = {};
 let stoppedSymbolsCooldown = {};
 let blockedBuySymbols = {};
+let spreadSkipStreak = {};
 
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
@@ -49,8 +50,12 @@ const MAX_ALLOWED_SPREAD_PCT = 0.75;
 const MIN_BOOK_DEPTH_EUR = 120;
 const MIN_TRACKED_POSITION_EUR = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
-const SYMBOL_STOP_COOLDOWN_MS = 30 * 60 * 1000;
+
+const POST_SELL_COOLDOWN_MS = 45 * 60 * 1000;
+const SYMBOL_STOP_COOLDOWN_MS = 60 * 60 * 1000;
 const UNBUYABLE_SYMBOL_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+const SPREAD_STREAK_TO_BLOCK = 3;
+const SPREAD_BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
 const MAX_DIP_HOLD_CYCLES_15M_1H = 10;
 
 const TOP_MOVERS_TO_ANALYZE = 14;
@@ -68,9 +73,41 @@ function isSymbolBlockedForBuy(symbol) {
     return true;
 }
 
-function blockSymbolForBuy(symbol, reason) {
-    blockedBuySymbols[symbol] = Date.now() + UNBUYABLE_SYMBOL_COOLDOWN_MS;
-    console.log(`[ESCLUSA BUY 3h] ${symbol}: ${reason}`);
+function blockSymbolForBuy(symbol, reason, durationMs = UNBUYABLE_SYMBOL_COOLDOWN_MS) {
+    blockedBuySymbols[symbol] = Date.now() + durationMs;
+    console.log(`[ESCLUSA BUY ${Math.round(durationMs / 60000)}m] ${symbol}: ${reason}`);
+}
+
+function isInCooldown(symbol) {
+    const exp = stoppedSymbolsCooldown[symbol];
+    if (!exp) return false;
+    if (Date.now() >= exp) {
+        delete stoppedSymbolsCooldown[symbol];
+        return false;
+    }
+    return true;
+}
+
+function setSymbolCooldown(symbol, durationMs, reason) {
+    const nextExp = Date.now() + durationMs;
+    if (!stoppedSymbolsCooldown[symbol] || nextExp > stoppedSymbolsCooldown[symbol]) {
+        stoppedSymbolsCooldown[symbol] = nextExp;
+    }
+    console.log(`[COOLDOWN ${Math.round(durationMs / 60000)}m] ${symbol}: ${reason}`);
+}
+
+function recordSpreadSkip(symbol, spreadPct) {
+    const nextStreak = (spreadSkipStreak[symbol] || 0) + 1;
+    spreadSkipStreak[symbol] = nextStreak;
+    console.log(`[SKIP BOOK] ${symbol}: Spread ${spreadPct.toFixed(2)}% (streak ${nextStreak}/${SPREAD_STREAK_TO_BLOCK})`);
+    if (nextStreak >= SPREAD_STREAK_TO_BLOCK) {
+        spreadSkipStreak[symbol] = 0;
+        blockSymbolForBuy(symbol, `spread alto ripetuto (${spreadPct.toFixed(2)}%)`, SPREAD_BLOCK_COOLDOWN_MS);
+    }
+}
+
+function clearSpreadSkip(symbol) {
+    if (spreadSkipStreak[symbol]) delete spreadSkipStreak[symbol];
 }
 
 function renderOpenPositionsHtml() {
@@ -80,29 +117,14 @@ function renderOpenPositionsHtml() {
     }
 
     const rows = entries.map(([sym, pos]) => {
-        const curPrice = pos.currentPrice || pos.entryPrice || 0;
         const amt = pos.amount || 0;
-        const valEur = amt * curPrice;
-        const pnlGrossPct = typeof pos.pnlGrossPct === 'number'
-            ? pos.pnlGrossPct
-            : (pos.entryPrice > 0 ? ((curPrice - pos.entryPrice) / pos.entryPrice) * 100 : 0);
-        const peakGrossPct = typeof pos.peakGrossPct === 'number' ? pos.peakGrossPct : 0;
-        const tpGross = typeof pos.targetGrossTpPct === 'number' ? pos.targetGrossTpPct : DEFAULT_GROSS_TP_PCT;
-        const mins = pos.time ? Math.floor((Date.now() - pos.time) / 60000) : 0;
-        const pnlColor = pnlGrossPct >= 0 ? '#4ade80' : '#f87171';
-
+        const entry = Number(pos.entryPrice || 0).toFixed(6);
+        const tpGross = Number(pos.targetGrossTpPct ?? DEFAULT_GROSS_TP_PCT).toFixed(2);
         return `
             <tr>
                 <td style="padding:8px;border-bottom:1px solid #333;"><b>${sym}</b></td>
-                <td style="padding:8px;border-bottom:1px solid #333;">${amt}</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">EUR ${Number(pos.entryPrice || 0).toFixed(6)}</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">EUR ${Number(curPrice).toFixed(6)}</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">EUR ${valEur.toFixed(2)}</td>
-                <td style="padding:8px;border-bottom:1px solid #333;color:${pnlColor};"><b>${pnlGrossPct >= 0 ? '+' : ''}${pnlGrossPct.toFixed(2)}% lordo</b></td>
-                <td style="padding:8px;border-bottom:1px solid #333;">+${peakGrossPct.toFixed(2)}% lordo</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">TP +${tpGross.toFixed(2)}% lordo</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">${pos.exitDecision || 'MONITORAGGIO'}</td>
-                <td style="padding:8px;border-bottom:1px solid #333;">${mins}m</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">${amt} (carico EUR ${entry})</td>
+                <td style="padding:8px;border-bottom:1px solid #333;"><b>+${tpGross}% lordo</b></td>
             </tr>
         `;
     }).join('');
@@ -111,16 +133,9 @@ function renderOpenPositionsHtml() {
         <table style="width:100%;border-collapse:collapse;margin-top:10px;background:#1a1a1a;">
             <thead>
                 <tr style="background:#242424;text-align:left;">
-                    <th style="padding:8px;">Coppia</th>
-                    <th style="padding:8px;">Quantita</th>
-                    <th style="padding:8px;">Carico</th>
-                    <th style="padding:8px;">Attuale</th>
-                    <th style="padding:8px;">Valore EUR</th>
-                    <th style="padding:8px;">PnL Lordo %</th>
-                    <th style="padding:8px;">Picco Lordo %</th>
+                    <th style="padding:8px;">Comprato</th>
+                    <th style="padding:8px;">Quantita / Carico</th>
                     <th style="padding:8px;">TP Lordo</th>
-                    <th style="padding:8px;">Decisione Asset</th>
-                    <th style="padding:8px;">Aperta</th>
                 </tr>
             </thead>
             <tbody>${rows}</tbody>
@@ -134,6 +149,7 @@ app.get('/', (req, res) => {
         : (marketContext.regime === 'LATERALE' ? '#facc15' : '#f87171');
 
     const excludedList = Object.keys(blockedBuySymbols).filter(s => isSymbolBlockedForBuy(s));
+    const cooldownList = Object.keys(stoppedSymbolsCooldown).filter(s => isInCooldown(s));
 
     res.send(`
         <html>
@@ -144,7 +160,8 @@ app.get('/', (req, res) => {
                 <p><b>Ultima attivita:</b> ${lastLog}</p>
                 <p><b>Regime:</b> ${marketContext.regime} | <b>Acquisti LIMIT:</b> ${marketContext.canBuy ? 'ATTIVI' : 'BLOCCATI'} | <b>Hard Stop Lordo:</b> ${HARD_STOP_LOSS_GROSS_PCT.toFixed(2)}% | <b>Movers:</b> ${activeMoversCount}/${scannedSymbolsCount}</p>
                 <p><b>Coppie escluse temporaneamente:</b> ${excludedList.length > 0 ? excludedList.join(', ') : 'Nessuna'}</p>
-                <h3>Posizioni Aperte (>= EUR ${MIN_TRACKED_POSITION_EUR.toFixed(2)})</h3>
+                <p><b>Coppie in cooldown post-vendita:</b> ${cooldownList.length > 0 ? cooldownList.join(', ') : 'Nessuna'}</p>
+                <h3>Posizioni & TP Lordo</h3>
                 ${renderOpenPositionsHtml()}
             </body>
         </html>
@@ -152,7 +169,7 @@ app.get('/', (req, res) => {
 });
 
 app.get('/api/positions', (req, res) => {
-    res.json({ success: true, marketContext, positions: activePositions, blockedBuySymbols });
+    res.json({ success: true, marketContext, positions: activePositions, blockedBuySymbols, stoppedSymbolsCooldown });
 });
 
 app.post('/api/toggle', (req, res) => {
@@ -319,7 +336,7 @@ function getFibonacciTrendReference(ohlcv, lookback = 32) {
 
 // ================= BOOK + PRESSIONE ACQUIRENTI =================
 
-async function evaluateOrderBook(symbol, side = 'buy') {
+async function evaluateOrderBook(symbol, side = 'buy', trackSpread = false) {
     try {
         const book = await exchange.fetchOrderBook(symbol, 15);
         const bids = Array.isArray(book?.bids) ? book.bids : [];
@@ -339,12 +356,14 @@ async function evaluateOrderBook(symbol, side = 'buy') {
         const bidAskRatio = askDepthEur > 0 ? bidDepthEur / askDepthEur : 1;
 
         if (spreadPct > MAX_ALLOWED_SPREAD_PCT) {
-            return { ok: false, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio, reason: `Spread ${spreadPct.toFixed(2)}%` };
+            if (trackSpread) recordSpreadSkip(symbol, spreadPct);
+            return { ok: false, spreadExceeded: true, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio, reason: `Spread ${spreadPct.toFixed(2)}%` };
         }
         if (totalDepth < MIN_BOOK_DEPTH_EUR) {
             return { ok: false, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio, reason: `Depth EUR ${totalDepth.toFixed(0)}` };
         }
 
+        if (trackSpread) clearSpreadSkip(symbol);
         return { ok: true, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio };
     } catch (e) {
         return { ok: false, reason: e.message };
@@ -354,7 +373,7 @@ async function evaluateOrderBook(symbol, side = 'buy') {
 // ================= VALUTAZIONE AUTONOMA POSIZIONE (15m E 1h) =================
 
 async function evaluatePositionAutonomously(symbol, currentPrice, entryPrice, pnlGrossPct, regime, dipHoldCycles) {
-    const bookEval = await evaluateOrderBook(symbol, 'sell');
+    const bookEval = await evaluateOrderBook(symbol, 'sell', false);
     const bidAskRatio = typeof bookEval.bidAskRatio === 'number' ? bookEval.bidAskRatio : 1;
 
     let ohlcv15m = [];
@@ -418,23 +437,23 @@ async function evaluatePositionAutonomously(symbol, currentPrice, entryPrice, pn
         };
     }
 
-    // 2. Valutazione rimbalzo su 15m e 1h (book solo come controllo anti-trappola)
+    // 2. Valutazione rimbalzo su 15m e 1h (nessun blocco RSI su HOLD_DIP; book solo come controllo anti-trappola)
     if (pnlGrossPct < 0) {
-        const structure15mOk = (sar15m && sar15m.isLong) || (ema25_15m && currentPrice >= ema25_15m * 0.993) || (macd15m && macd15m.isBullish);
-        const structure1hOk = !(sar1h && !sar1h.isLong && ema14_1h && currentPrice < ema14_1h * 0.992);
+        const strongBuyPressure = bidAskRatio >= 1.25;
+        const structure15mOk = (sar15m && sar15m.isLong) || (ema25_15m && currentPrice >= ema25_15m * 0.993) || (macd15m && macd15m.isBullish) || strongBuyPressure;
+        const structure1hOk = !(sar1h && !sar1h.isLong && ema14_1h && currentPrice < ema14_1h * 0.992) || strongBuyPressure;
         const bookNotHostile = bidAskRatio >= 0.85;
         const canRiskHold =
             structure15mOk &&
             structure1hOk &&
             bookNotHostile &&
-            rsi15m < 72 &&
             dipHoldCycles < MAX_DIP_HOLD_CYCLES_15M_1H &&
             regime !== 'SFAVOREVOLE';
 
         if (canRiskHold) {
             return {
                 action: 'HOLD_DIP',
-                reason: `TENGO 15m/1h (RSI15m ${rsi15m.toFixed(0)}, SAR1h ${sar1h?.isLong ? 'UP' : 'DN'}, ciclo ${dipHoldCycles + 1}/${MAX_DIP_HOLD_CYCLES_15M_1H})`,
+                reason: `TENGO 15m/1h (RSI15m ${rsi15m.toFixed(0)}, bid/ask ${bidAskRatio.toFixed(2)}, ciclo ${dipHoldCycles + 1}/${MAX_DIP_HOLD_CYCLES_15M_1H})`,
                 label: `HOLD 15m/1h (${dipHoldCycles + 1}/${MAX_DIP_HOLD_CYCLES_15M_1H})`,
                 dynamicTpGrossPct,
                 isEmergency: false
@@ -464,7 +483,7 @@ async function evaluatePositionAutonomously(symbol, currentPrice, entryPrice, pn
 function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
     const movers = [];
     for (const symbol of allEurAltSymbols) {
-        if (stoppedSymbolsCooldown[symbol] && Date.now() < stoppedSymbolsCooldown[symbol]) continue;
+        if (isInCooldown(symbol)) continue;
         if (isSymbolBlockedForBuy(symbol)) continue;
         const t = tickersMap ? tickersMap[symbol] : null;
         if (!t) continue;
@@ -703,7 +722,7 @@ async function runBotLoop() {
                             lastLog = `Venduto ${symbol} (${closeReason})`;
                             delete activePositions[symbol];
                             totalBalances[cleanCurr] = 0;
-                            if (isEmergency) stoppedSymbolsCooldown[symbol] = Date.now() + SYMBOL_STOP_COOLDOWN_MS;
+                            setSymbolCooldown(symbol, isEmergency ? SYMBOL_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, closeReason);
                             await new Promise(resolve => setTimeout(resolve, 2000));
                         }
                     } catch (errAsset) {
@@ -730,7 +749,7 @@ async function runBotLoop() {
 
                 const candidates = [];
                 for (const symbol of moversToScan) {
-                    if (isSymbolBlockedForBuy(symbol)) continue;
+                    if (isSymbolBlockedForBuy(symbol) || isInCooldown(symbol)) continue;
                     try {
                         const baseCurr = normalizeAssetCode(symbol.split('/')[0]);
                         if (isExcludedAsset(baseCurr)) continue;
@@ -756,16 +775,18 @@ async function runBotLoop() {
                 const selectedCandidates = candidates.slice(0, MAX_CANDIDATES_PER_CYCLE);
 
                 for (const cand of selectedCandidates) {
-                    if (isSymbolBlockedForBuy(cand.symbol)) continue;
+                    if (isSymbolBlockedForBuy(cand.symbol) || isInCooldown(cand.symbol)) continue;
                     const availableNow = eurBalance - MIN_EUR_RESERVE;
                     if (availableNow <= 0) break;
 
                     const minCost = exchange.markets[cand.symbol]?.limits?.cost?.min || 0;
                     if (minCost > 0 && availableNow < minCost) continue;
 
-                    const buyBook = await evaluateOrderBook(cand.symbol, 'buy');
+                    const buyBook = await evaluateOrderBook(cand.symbol, 'buy', true);
                     if (!buyBook.ok || (buyBook.bidAskRatio && buyBook.bidAskRatio < 0.70)) {
-                        console.log(`[SKIP BOOK] ${cand.symbol}: ${buyBook.reason || 'bid/ask debole'}`);
+                        if (!buyBook.spreadExceeded) {
+                            console.log(`[SKIP BOOK] ${cand.symbol}: ${buyBook.reason || 'bid/ask debole'}`);
+                        }
                         continue;
                     }
 
