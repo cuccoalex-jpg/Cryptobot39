@@ -15,14 +15,14 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -2.40%, anti-churning.";
+let lastLog = "Bot Kraken avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
 let marketContext = {
     regime: 'LATERALE',
     canBuy: false,
-    baseGrossTpPct: 1.80,
+    baseGrossTpPct: 2.20,
     btcChg1hGrossPct: 0,
     btcChg3hGrossPct: 0,
     btcTrendOk: false,
@@ -43,13 +43,13 @@ const excludedAssets = new Set([
 // ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE =================
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
-const MIN_GROSS_TP_FLOOR_PCT = 1.80;
+const MIN_GROSS_TP_FLOOR_PCT = 2.20;
 
-// Trailing TP: si arma a +1.75% e vende se ritraccia di 0.40% dal picco
-const TRAILING_ARM_GROSS_PCT = 1.75;
-const TRAILING_STEP_PCT = 0.40;
+// Trailing TP: si arma a +2.25% e vende se ritraccia di 0.45% dal picco
+const TRAILING_ARM_GROSS_PCT = 2.25;
+const TRAILING_STEP_PCT = 0.45;
 
-const FIXED_SL_GROSS_PCT = -2.40;
+const FIXED_SL_GROSS_PCT = -1.90;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
 const LIMIT_SELL_WAIT_MS = 12000;
 
@@ -773,6 +773,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Trailing TP (1.80% floor) in ascolto sulla porta ${PORT}`);
+    console.log(`Server Trailing TP (SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
     setTimeout(() => runBotLoop(), 3000);
 });
