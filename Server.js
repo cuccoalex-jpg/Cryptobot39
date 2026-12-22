@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -37,10 +37,11 @@ let spreadSkipStreak = {};
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
     'ETH', 'XETH',
-    'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'ZUSD'
+    'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'USD', 'ZUSD'
 ]);
 
-// ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE =================
+// ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE (QUOTE USD) =================
+const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
 const MIN_GROSS_TP_FLOOR_PCT = 2.20;
@@ -53,12 +54,12 @@ const FIXED_SL_GROSS_PCT = -1.90;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
 const LIMIT_SELL_WAIT_MS = 12000;
 
-const MIN_EUR_RESERVE = 0.02;
+const MIN_USD_RESERVE = 0.02;
 const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
 const LIMIT_SELL_SLIPPAGE_PCT = 0.05;
 const MAX_ALLOWED_SPREAD_PCT = 0.75;
-const MIN_BOOK_DEPTH_EUR = 120;
-const MIN_TRACKED_POSITION_EUR = 0.50;
+const MIN_BOOK_DEPTH_USD = 120;
+const MIN_TRACKED_POSITION_USD = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 
 const POST_SELL_COOLDOWN_MS = 45 * 60 * 1000;
@@ -69,7 +70,7 @@ const SPREAD_BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
 
 const TOP_MOVERS_TO_ANALYZE = 14;
 const MIN_RECENT_RANGE_PCT = 1.35;
-const MIN_QUOTE_VOLUME_EUR = 4000;
+const MIN_QUOTE_VOLUME_USD = 4000;
 const MAX_CANDIDATES_PER_CYCLE = 1;
 const LOOP_SLEEP_MS = 15000;
 
@@ -91,9 +92,9 @@ function isExcludedAsset(rawOrCleanCurrency) {
     return excludedAssets.has(upper) || excludedAssets.has(norm);
 }
 
-function isMeaningfulHolding(amount, priceEur) {
+function isMeaningfulHolding(amount, priceUsd) {
     if (!amount || amount <= MIN_COIN_AMOUNT_FLOOR) return false;
-    if (priceEur && priceEur > 0) return (amount * priceEur) >= MIN_TRACKED_POSITION_EUR;
+    if (priceUsd && priceUsd > 0) return (amount * priceUsd) >= MIN_TRACKED_POSITION_USD;
     return amount >= 0.01;
 }
 
@@ -104,26 +105,26 @@ function computeRequiredGrossTpPct(spreadPct = 0.25) {
     return Math.max(MIN_GROSS_TP_FLOOR_PCT, Number(req.toFixed(2)));
 }
 
-function extractEurBalances(balance) {
+function extractUsdBalances(balance) {
     const freeMap = balance?.free || {};
     const usedMap = balance?.used || {};
     const totalMap = balance?.total || {};
     const infoMap = balance?.info || {};
 
-    const freeEur = Math.max(0, ...[
-        freeMap['EUR'], freeMap['ZEUR'], balance?.['EUR']?.free, balance?.['ZEUR']?.free,
+    const freeUsd = Math.max(0, ...[
+        freeMap['USD'], freeMap['ZUSD'], balance?.['USD']?.free, balance?.['ZUSD']?.free,
     ].map(toNum));
 
-    const totalEur = Math.max(freeEur, ...[
-        totalMap['EUR'], totalMap['ZEUR'], infoMap['ZEUR'], infoMap['EUR'],
-        balance?.['EUR']?.total, balance?.['ZEUR']?.total,
+    const totalUsd = Math.max(freeUsd, ...[
+        totalMap['USD'], totalMap['ZUSD'], infoMap['ZUSD'], infoMap['USD'],
+        balance?.['USD']?.total, balance?.['ZUSD']?.total,
     ].map(toNum));
 
-    const usedEur = Math.max(0, ...[
-        usedMap['EUR'], usedMap['ZEUR'], balance?.['EUR']?.used, balance?.['ZEUR']?.used,
-    ].map(toNum), Math.max(0, totalEur - freeEur));
+    const usedUsd = Math.max(0, ...[
+        usedMap['USD'], usedMap['ZUSD'], balance?.['USD']?.used, balance?.['ZUSD']?.used,
+    ].map(toNum), Math.max(0, totalUsd - freeUsd));
 
-    return { freeEur, usedEur, totalEur };
+    return { freeUsd, usedUsd, totalUsd };
 }
 
 function isSymbolBlockedForBuy(symbol) {
@@ -189,7 +190,7 @@ function renderOpenPositionsHtml() {
         return `
             <tr>
                 <td style="padding:8px;border-bottom:1px solid #333;"><b>${sym}</b></td>
-                <td style="padding:8px;border-bottom:1px solid #333;">${amt} (carico EUR ${entry})</td>
+                <td style="padding:8px;border-bottom:1px solid #333;">${amt} (carico USD ${entry})</td>
                 <td style="padding:8px;border-bottom:1px solid #333;"><b>+${tpGross}% lordo</b></td>
             </tr>
         `;
@@ -214,9 +215,9 @@ app.get('/', (req, res) => {
     const tpFloor = computeRequiredGrossTpPct(0.25);
     res.send(`
         <html>
-            <head><title>Cryptobot39</title></head>
+            <head><title>Cryptobot39 USD</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
-                <h2>Posizioni & TP Lordo</h2>
+                <h2>Posizioni & TP Lordo (USD)</h2>
                 <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'} | TP min: +${tpFloor.toFixed(2)}% | Trail: +${TRAILING_ARM_GROSS_PCT.toFixed(2)}% (-${TRAILING_STEP_PCT.toFixed(2)}%) | SL: ${FIXED_SL_GROSS_PCT.toFixed(2)}%</p>
                 ${renderOpenPositionsHtml()}
             </body>
@@ -227,6 +228,7 @@ app.get('/', (req, res) => {
 app.get('/api/positions', (req, res) => {
     res.json({
         success: true,
+        quote: 'USD',
         estFeeRoundtripPct: EST_FEE_ROUNDTRIP_PCT,
         minNetProfitPct: MIN_NET_PROFIT_PCT,
         trailingArmGrossPct: TRAILING_ARM_GROSS_PCT,
@@ -244,7 +246,7 @@ app.post('/api/adopt', async (req, res) => {
     try {
         const { symbol, entryPrice, targetGrossTpPct } = req.body || {};
         if (!symbol || !Number(entryPrice) || Number(entryPrice) <= 0) {
-            return res.status(400).json({ success: false, error: 'Serve symbol (es. SC/EUR) e entryPrice > 0' });
+            return res.status(400).json({ success: false, error: 'Serve symbol (es. MEME/USD) e entryPrice > 0' });
         }
         await exchange.loadMarkets();
         const normSym = String(symbol).toUpperCase();
@@ -408,20 +410,20 @@ async function evaluateOrderBook(symbol, side = 'buy', trackSpread = false) {
         if (bestBid <= 0 || bestAsk <= 0 || bestAsk < bestBid) return { ok: false, reason: "Bid/Ask non validi" };
 
         const spreadPct = ((bestAsk - bestBid) / ((bestBid + bestAsk) / 2)) * 100;
-        const bidDepthEur = bids.slice(0, 10).reduce((s, l) => s + ((l[0] > 0 && l[1] > 0) ? l[0] * l[1] : 0), 0);
-        const askDepthEur = asks.slice(0, 10).reduce((s, l) => s + ((l[0] > 0 && l[1] > 0) ? l[0] * l[1] : 0), 0);
-        const totalDepth = side === 'buy' ? askDepthEur : bidDepthEur;
-        const bidAskRatio = askDepthEur > 0 ? bidDepthEur / askDepthEur : 1;
+        const bidDepthUsd = bids.slice(0, 10).reduce((s, l) => s + ((l[0] > 0 && l[1] > 0) ? l[0] * l[1] : 0), 0);
+        const askDepthUsd = asks.slice(0, 10).reduce((s, l) => s + ((l[0] > 0 && l[1] > 0) ? l[0] * l[1] : 0), 0);
+        const totalDepth = side === 'buy' ? askDepthUsd : bidDepthUsd;
+        const bidAskRatio = askDepthUsd > 0 ? bidDepthUsd / askDepthUsd : 1;
 
         if (spreadPct > MAX_ALLOWED_SPREAD_PCT) {
             if (trackSpread) recordSpreadSkip(symbol, spreadPct);
-            return { ok: false, spreadExceeded: true, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio };
+            return { ok: false, spreadExceeded: true, bestBid, bestAsk, spreadPct, bidDepthUsd, askDepthUsd, bidAskRatio };
         }
-        if (totalDepth < MIN_BOOK_DEPTH_EUR) {
-            return { ok: false, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio, reason: `Depth EUR ${totalDepth.toFixed(0)}` };
+        if (totalDepth < MIN_BOOK_DEPTH_USD) {
+            return { ok: false, bestBid, bestAsk, spreadPct, bidDepthUsd, askDepthUsd, bidAskRatio, reason: `Depth USD ${totalDepth.toFixed(0)}` };
         }
         if (trackSpread) clearSpreadSkip(symbol);
-        return { ok: true, bestBid, bestAsk, spreadPct, bidDepthEur, askDepthEur, bidAskRatio };
+        return { ok: true, bestBid, bestAsk, spreadPct, bidDepthUsd, askDepthUsd, bidAskRatio };
     } catch (e) {
         return { ok: false, reason: e.message };
     }
@@ -457,11 +459,11 @@ async function sellPosition(symbol, freeAmt, isStopLoss) {
     return null;
 }
 
-// ================= SCREENING & REGIME ORIGINALE =================
+// ================= SCREENING & REGIME ORIGINALE (USD) =================
 
-function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
+function selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap) {
     const movers = [];
-    for (const symbol of allEurAltSymbols) {
+    for (const symbol of allUsdAltSymbols) {
         if (isAssetInCooldown(symbol) || isSymbolBlockedForBuy(symbol)) continue;
         const t = tickersMap?.[symbol];
         if (!t) continue;
@@ -475,7 +477,7 @@ function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
         if (quoteVol <= 0 && toNum(t.baseVolume) > 0) quoteVol = toNum(t.baseVolume) * last;
 
         const rangePct = low > 0 ? ((high - low) / low) * 100 : pct;
-        if (quoteVol < MIN_QUOTE_VOLUME_EUR) continue;
+        if (quoteVol < MIN_QUOTE_VOLUME_USD) continue;
         if (rangePct < MIN_RECENT_RANGE_PCT && pct < MIN_RECENT_RANGE_PCT) continue;
 
         movers.push({ symbol, score: rangePct * 1.4 + pct * 1.2 + Math.min(6, quoteVol / 5000) });
@@ -485,7 +487,7 @@ function selectActiveMoversFromTickers(allEurAltSymbols, tickersMap) {
 }
 
 async function evaluateMarketRegime() {
-    const btcSymbol = exchange.markets['BTC/EUR'] ? 'BTC/EUR' : (exchange.markets['XBT/EUR'] ? 'XBT/EUR' : null);
+    const btcSymbol = exchange.markets['BTC/USD'] ? 'BTC/USD' : (exchange.markets['XBT/USD'] ? 'XBT/USD' : null);
     if (!btcSymbol) {
         return { regime: 'LATERALE', canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25), btcChg1hGrossPct: 0, btcChg3hGrossPct: 0, btcTrendOk: true, label: "BTC ND -> LATERALE" };
     }
@@ -561,7 +563,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     return { valid: true, score };
 }
 
-// ================= CICLO PRINCIPALE =================
+// ================= CICLO PRINCIPALE (RESTA IN USD, NESSUN RIENTRO AUTOMATICO IN EUR) =================
 
 async function runBotLoop() {
     while (true) {
@@ -570,18 +572,18 @@ async function runBotLoop() {
                 const now = new Date().toLocaleString();
                 await exchange.loadMarkets();
 
-                const allEurAltSymbols = Object.keys(exchange.markets).filter(sym => {
+                const allUsdAltSymbols = Object.keys(exchange.markets).filter(sym => {
                     const m = exchange.markets[sym];
                     if (!m || !m.active || m.spot === false) return false;
                     const [base, quote] = sym.split('/');
-                    return quote && base && (quote === 'EUR' || quote === 'ZEUR') && !isExcludedAsset(base);
+                    return quote && base && QUOTE_CODES.includes(quote) && !isExcludedAsset(base);
                 });
 
-                scannedSymbolsCount = allEurAltSymbols.length;
+                scannedSymbolsCount = allUsdAltSymbols.length;
                 marketContext = await evaluateMarketRegime();
 
                 let balance = await exchange.fetchBalance();
-                let { freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance);
+                let { freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance);
                 const totalBalances = Object.assign({}, balance.total || {});
 
                 const assetKeys = Object.keys(totalBalances).filter(rawCurr => !isExcludedAsset(rawCurr) && toNum(totalBalances[rawCurr]) > MIN_COIN_AMOUNT_FLOOR);
@@ -590,7 +592,9 @@ async function runBotLoop() {
                 for (const rawCurr of assetKeys) {
                     const cleanCurr = normalizeAssetCode(rawCurr);
                     if (isExcludedAsset(cleanCurr)) continue;
-                    let symbol = exchange.markets[`${cleanCurr}/EUR`] ? `${cleanCurr}/EUR` : (exchange.markets[`${rawCurr}/EUR`] ? `${rawCurr}/EUR` : null);
+                    const symbol = exchange.markets[`${cleanCurr}/USD`]
+                        ? `${cleanCurr}/USD`
+                        : (exchange.markets[`${rawCurr}/USD`] ? `${rawCurr}/USD` : null);
                     if (!symbol) continue;
 
                     try {
@@ -655,12 +659,12 @@ async function runBotLoop() {
                             const sellRes = await sellPosition(symbol, freeAmt, isStopLoss);
                             if (sellRes) {
                                 console.log(`[SELL OK] ${symbol} (${reason}) PnL ${pnlGrossPct.toFixed(2)}% ID: ${sellRes?.id || 'n/d'}`);
-                                lastLog = `Venduto ${symbol} (${reason})`;
+                                lastLog = `Venduto ${symbol} (${reason}) -> saldo resta in USD`;
                                 delete activePositions[symbol];
                                 setAssetCooldown(cleanCurr, isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, reason);
                                 await new Promise(r => setTimeout(r, 1500));
                                 balance = await exchange.fetchBalance();
-                                ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
+                                ({ freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance));
                             } else {
                                 console.log(`[SELL RETRY] ${symbol}: limit non eseguito, riprovo al prossimo ciclo`);
                             }
@@ -675,14 +679,14 @@ async function runBotLoop() {
                 }
 
                 let tickersMap = {};
-                try { tickersMap = await exchange.fetchTickers(allEurAltSymbols); } catch (e) {}
-                const moversToScan = selectActiveMoversFromTickers(allEurAltSymbols, tickersMap);
+                try { tickersMap = await exchange.fetchTickers(allUsdAltSymbols); } catch (e) {}
+                const moversToScan = selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap);
                 activeMoversCount = moversToScan.length;
 
-                const spendableEur = eurBalance - MIN_EUR_RESERVE;
-                console.log(`[${now}] EUR free: ${eurBalance.toFixed(2)} (used: ${usedEur.toFixed(2)}, tot: ${totalEur.toFixed(2)}) | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
+                const spendableUsd = usdBalance - MIN_USD_RESERVE;
+                console.log(`[${now}] USD free: ${usdBalance.toFixed(2)} (used: ${usedUsd.toFixed(2)}, tot: ${totalUsd.toFixed(2)}) | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
 
-                if (!marketContext.canBuy || spendableEur <= 0) {
+                if (!marketContext.canBuy || spendableUsd <= 0) {
                     await new Promise(r => setTimeout(r, LOOP_SLEEP_MS));
                     continue;
                 }
@@ -713,7 +717,7 @@ async function runBotLoop() {
 
                 candidates.sort((a, b) => b.score - a.score);
                 for (const cand of candidates.slice(0, MAX_CANDIDATES_PER_CYCLE)) {
-                    const availableNow = eurBalance - MIN_EUR_RESERVE;
+                    const availableNow = usdBalance - MIN_USD_RESERVE;
                     if (availableNow <= 0) break;
                     const minCost = toNum(exchange.markets[cand.symbol]?.limits?.cost?.min);
                     if (minCost > 0 && availableNow < minCost) continue;
@@ -742,7 +746,7 @@ async function runBotLoop() {
                         if (filledAmt <= 0 && finalOrder?.status === 'open') {
                             try { await exchange.cancelOrder(orderRes.id, cand.symbol); } catch (e) {}
                             balance = await exchange.fetchBalance();
-                            ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
+                            ({ freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance));
                             continue;
                         }
 
@@ -759,7 +763,7 @@ async function runBotLoop() {
 
                         await new Promise(r => setTimeout(r, 1500));
                         balance = await exchange.fetchBalance();
-                        ({ freeEur: eurBalance, usedEur, totalEur } = extractEurBalances(balance));
+                        ({ freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance));
                     } catch (buyErr) {
                         blockSymbolForBuy(cand.symbol, buyErr?.message || String(buyErr));
                     }
@@ -773,6 +777,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Trailing TP (SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
+    console.log(`Server Trailing TP USD (SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
     setTimeout(() => runBotLoop(), 3000);
 });
