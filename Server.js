@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: ingresso originale 5m/15m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: base originale + filtro movimento reale, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -40,7 +40,7 @@ const excludedAssets = new Set([
     'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'USD', 'ZUSD'
 ]);
 
-// ================= PARAMETRI NETTI, USCITA REGOLATA & INGRESSO ORIGINALE (QUOTE USD) =================
+// ================= PARAMETRI NETTI, USCITA REGOLATA & FILTRO MOVIMENTO REALE (QUOTE USD) =================
 const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
@@ -70,9 +70,14 @@ const SPREAD_BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
 
 const TOP_MOVERS_TO_ANALYZE = 14;
 const MIN_RECENT_RANGE_PCT = 1.35;
-const MIN_QUOTE_VOLUME_USD = 4000;
-const MAX_CANDIDATES_PER_CYCLE = 1;
+const MIN_QUOTE_VOLUME_USD = 25000;
+const MAX_CANDIDATES_PER_CYCLE = 3;
 const LOOP_SLEEP_MS = 15000;
+
+// Filtro movimento reale sugli ultimi 20 minuti (5m)
+const MIN_AVG_CANDLE_RANGE_5M_PCT = 0.22;
+const MIN_ACTIVE_BARS_IN_LAST_3 = 2;
+const MIN_POS_IN_RECENT_12_RANGE = 0.45;
 
 function toNum(v) {
     const n = Number(v);
@@ -302,7 +307,7 @@ app.post('/api/resume', (req, res) => {
     res.json({ success: true, botRunning, message: lastLog });
 });
 
-// ================= SUITE INDICATORI ORIGINALE =================
+// ================= SUITE INDICATORI =================
 
 function calculateSMA(values, period) {
     if (!values || values.length < period) return null;
@@ -459,7 +464,7 @@ async function sellPosition(symbol, freeAmt, isStopLoss) {
     return null;
 }
 
-// ================= SCREENING & REGIME ORIGINALE (USD) =================
+// ================= SCREENING & REGIME (USD) =================
 
 function selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap) {
     const movers = [];
@@ -529,6 +534,27 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const curPrice = closes5m[closes5m.length - 1];
     if (!curPrice || curPrice <= 0) return { valid: false, score: 0 };
 
+    // Filtro "si muove davvero adesso" (ultimi 20 minuti su 5m)
+    const last4 = ohlcv5m.slice(-4);
+    const avgCandleRangePct = last4.reduce((sum, c) => {
+        const high = toNum(c[2]);
+        const low = toNum(c[3]);
+        return sum + (low > 0 ? ((high - low) / low) * 100 : 0);
+    }, 0) / last4.length;
+    if (avgCandleRangePct < MIN_AVG_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
+
+    const last3Vols = vols5m.slice(-3);
+    const activeBars = last3Vols.filter(v => v > 0).length;
+    if (activeBars < MIN_ACTIVE_BARS_IN_LAST_3) return { valid: false, score: 0 };
+
+    const last12 = ohlcv5m.slice(-12);
+    const recentHigh = Math.max(...last12.map(c => toNum(c[2])));
+    const recentLow = Math.min(...last12.map(c => toNum(c[3]) || Infinity));
+    if (recentHigh > recentLow && Number.isFinite(recentLow)) {
+        const posInRange = (curPrice - recentLow) / (recentHigh - recentLow);
+        if (posInRange < MIN_POS_IN_RECENT_12_RANGE) return { valid: false, score: 0 };
+    }
+
     const ema7 = calculateEMA(closes5m, 7);
     const ema14 = calculateEMA(closes5m, 14);
     const ema25 = calculateEMA(closes5m, 25);
@@ -560,7 +586,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
 
     const minSignalsRequired = regime === 'FAVOREVOLE' ? 6 : 7;
     if (bullSignals < minSignalsRequired) return { valid: false, score: 0 };
-    return { valid: true, score };
+    return { valid: true, score: score + avgCandleRangePct };
 }
 
 // ================= CICLO PRINCIPALE (RESTA IN USD, NESSUN RIENTRO AUTOMATICO IN EUR) =================
