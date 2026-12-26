@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: base originale + filtro movimento reale, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: scalping liquidita' + impulso 5m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -37,10 +37,11 @@ let spreadSkipStreak = {};
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
     'ETH', 'XETH',
-    'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'USD', 'ZUSD'
+    'EUR', 'ZEUR', 'USDC', 'EURC', 'USDT', 'DAI', 'PYUSD', 'KFEE', 'USD', 'ZUSD',
+    'RIVER'
 ]);
 
-// ================= PARAMETRI NETTI, USCITA REGOLATA & FILTRO MOVIMENTO REALE (QUOTE USD) =================
+// ================= PARAMETRI NETTI, SCALPING LIQUIDITA' & IMPULSO REALE (QUOTE USD) =================
 const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
@@ -57,8 +58,9 @@ const LIMIT_SELL_WAIT_MS = 12000;
 const MIN_USD_RESERVE = 0.02;
 const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
 const LIMIT_SELL_SLIPPAGE_PCT = 0.05;
-const MAX_ALLOWED_SPREAD_PCT = 0.75;
-const MIN_BOOK_DEPTH_USD = 120;
+const MAX_ALLOWED_SPREAD_PCT = 0.55;
+const MIN_BOOK_DEPTH_USD = 800;
+const MIN_BID_ASK_RATIO = 0.80;
 const MIN_TRACKED_POSITION_USD = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 
@@ -68,16 +70,18 @@ const UNBUYABLE_SYMBOL_COOLDOWN_MS = 3 * 60 * 60 * 1000;
 const SPREAD_STREAK_TO_BLOCK = 3;
 const SPREAD_BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
 
-const TOP_MOVERS_TO_ANALYZE = 14;
+const TOP_MOVERS_TO_ANALYZE = 18;
 const MIN_RECENT_RANGE_PCT = 1.35;
-const MIN_QUOTE_VOLUME_USD = 25000;
+const MIN_QUOTE_VOLUME_USD = 150000;
 const MAX_CANDIDATES_PER_CYCLE = 3;
 const LOOP_SLEEP_MS = 15000;
 
 // Filtro movimento reale sugli ultimi 20 minuti (5m)
-const MIN_AVG_CANDLE_RANGE_5M_PCT = 0.22;
-const MIN_ACTIVE_BARS_IN_LAST_3 = 2;
-const MIN_POS_IN_RECENT_12_RANGE = 0.45;
+const MIN_AVG_CANDLE_RANGE_5M_PCT = 0.30;
+const MIN_LAST_CANDLE_RANGE_5M_PCT = 0.20;
+const MIN_ACTIVE_BARS_IN_LAST_3 = 3;
+const MIN_POS_IN_RECENT_12_RANGE = 0.50;
+const MIN_VOL_RATIO_5M = 1.60;
 
 function toNum(v) {
     const n = Number(v);
@@ -485,7 +489,7 @@ function selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap) {
         if (quoteVol < MIN_QUOTE_VOLUME_USD) continue;
         if (rangePct < MIN_RECENT_RANGE_PCT && pct < MIN_RECENT_RANGE_PCT) continue;
 
-        movers.push({ symbol, score: rangePct * 1.4 + pct * 1.2 + Math.min(6, quoteVol / 5000) });
+        movers.push({ symbol, score: rangePct * 1.1 + pct * 1.0 + Math.min(12, quoteVol / 50000) });
     }
     movers.sort((a, b) => b.score - a.score);
     return movers.slice(0, TOP_MOVERS_TO_ANALYZE).map(m => m.symbol);
@@ -502,7 +506,7 @@ async function evaluateMarketRegime() {
             exchange.fetchOHLCV(btcSymbol, '1h', undefined, 24)
         ]);
         const c15 = (ohlcv15m || []).map(c => c[4]);
-        const c1h = (ohlcv1h || []).map(c => c[4]);
+        const c1h = (ohlcv15m || []).length ? (ohlcv1h || []).map(c => c[4]) : [];
         const p15Now = c15[c15.length - 1] || 0;
         const p15Prev4 = c15[Math.max(0, c15.length - 5)] || p15Now;
         const p1hNow = c1h[c1h.length - 1] || p15Now;
@@ -543,6 +547,12 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     }, 0) / last4.length;
     if (avgCandleRangePct < MIN_AVG_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
 
+    // L'ultima candela 5m deve muoversi davvero (niente coin gia' spente)
+    const lastBar = ohlcv5m[ohlcv5m.length - 1];
+    const lastBarLow = toNum(lastBar[3]);
+    const lastBarRangePct = lastBarLow > 0 ? ((toNum(lastBar[2]) - lastBarLow) / lastBarLow) * 100 : 0;
+    if (lastBarRangePct < MIN_LAST_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
+
     const last3Vols = vols5m.slice(-3);
     const activeBars = last3Vols.filter(v => v > 0).length;
     if (activeBars < MIN_ACTIVE_BARS_IN_LAST_3) return { valid: false, score: 0 };
@@ -555,6 +565,13 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
         if (posInRange < MIN_POS_IN_RECENT_12_RANGE) return { valid: false, score: 0 };
     }
 
+    // Volume fresco: picco reale sull'ultima o penultima candela 5m
+    const avgVol = vols5m.slice(-10, -1).reduce((a, b) => a + b, 0) / 9;
+    const volLast = vols5m[vols5m.length - 1] || 0;
+    const volPrev = vols5m[vols5m.length - 2] || 0;
+    const volRatio = avgVol > 0 ? Math.max(volLast, volPrev) / avgVol : 1;
+    if (volRatio < MIN_VOL_RATIO_5M) return { valid: false, score: 0 };
+
     const ema7 = calculateEMA(closes5m, 7);
     const ema14 = calculateEMA(closes5m, 14);
     const ema25 = calculateEMA(closes5m, 25);
@@ -566,9 +583,6 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const mom5 = calculateMomentum(closes5m, 5);
     const rsi14 = calculateRSI(closes5m, 14);
     const macd = calculateMACD(closes5m, 12, 26, 9);
-
-    const avgVol = vols5m.slice(-10, -1).reduce((a, b) => a + b, 0) / 9;
-    const volRatio = avgVol > 0 ? (vols5m[vols5m.length - 1] || 0) / avgVol : 1;
 
     if (rsi14 < 45 || rsi14 > 68) return { valid: false, score: 0 };
     if (mom5.pct <= 0.12 || mom10.pct <= 0.20) return { valid: false, score: 0 };
@@ -586,7 +600,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
 
     const minSignalsRequired = regime === 'FAVOREVOLE' ? 6 : 7;
     if (bullSignals < minSignalsRequired) return { valid: false, score: 0 };
-    return { valid: true, score: score + avgCandleRangePct };
+    return { valid: true, score: score + avgCandleRangePct + lastBarRangePct };
 }
 
 // ================= CICLO PRINCIPALE (RESTA IN USD, NESSUN RIENTRO AUTOMATICO IN EUR) =================
@@ -749,7 +763,7 @@ async function runBotLoop() {
                     if (minCost > 0 && availableNow < minCost) continue;
 
                     const buyBook = await evaluateOrderBook(cand.symbol, 'buy', true);
-                    if (!buyBook.ok || (buyBook.bidAskRatio && buyBook.bidAskRatio < 0.70)) {
+                    if (!buyBook.ok || (buyBook.bidAskRatio && buyBook.bidAskRatio < MIN_BID_ASK_RATIO)) {
                         if (!buyBook.spreadExceeded) console.log(`[SKIP BOOK] ${cand.symbol}: ${buyBook.reason || 'bid/ask debole'}`);
                         continue;
                     }
