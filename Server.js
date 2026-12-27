@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: anti-pump morto, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: anti-pump morto, Trailing TP protetto + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -47,9 +47,10 @@ const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
 const MIN_GROSS_TP_FLOOR_PCT = 2.20;
 
-// Trailing TP: si arma a +2.25% e vende se ritraccia di 0.45% dal picco
+// Trailing TP: si arma a +2.25% e vende se ritraccia di 0.35% dal picco (con cuscinetto anti-quasi-pari)
 const TRAILING_ARM_GROSS_PCT = 2.25;
-const TRAILING_STEP_PCT = 0.45;
+const TRAILING_STEP_PCT = 0.35;
+const TRAILING_MIN_BUFFER_ABOVE_FEE_PCT = 0.50;
 
 const FIXED_SL_GROSS_PCT = -1.90;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
@@ -245,6 +246,7 @@ app.get('/api/positions', (req, res) => {
         minNetProfitPct: MIN_NET_PROFIT_PCT,
         trailingArmGrossPct: TRAILING_ARM_GROSS_PCT,
         trailingStepPct: TRAILING_STEP_PCT,
+        trailingMinBufferAboveFeePct: TRAILING_MIN_BUFFER_ABOVE_FEE_PCT,
         fixedSlGrossPct: FIXED_SL_GROSS_PCT,
         lastLog,
         marketContext,
@@ -697,11 +699,13 @@ async function runBotLoop() {
                         let isStopLoss = false;
                         let reason = '';
 
+                        const minTrailingGrossExit = EST_FEE_ROUNDTRIP_PCT + TRAILING_MIN_BUFFER_ABOVE_FEE_PCT;
+
                         if (pnlGrossPct <= FIXED_SL_GROSS_PCT) {
                             shouldSell = true;
                             isStopLoss = true;
                             reason = `STOP LOSS (${FIXED_SL_GROSS_PCT.toFixed(2)}%)`;
-                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && trailingArmed && pnlGrossPct <= (peakPnlPct - TRAILING_STEP_PCT) && pnlGrossPct >= (EST_FEE_ROUNDTRIP_PCT + 0.15)) {
+                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && trailingArmed && pnlGrossPct <= (peakPnlPct - TRAILING_STEP_PCT) && pnlGrossPct >= minTrailingGrossExit) {
                             shouldSell = true;
                             reason = `TRAILING TP (picco +${peakPnlPct.toFixed(2)}%, uscita +${pnlGrossPct.toFixed(2)}%)`;
                         } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && pnlGrossPct >= targetGrossTpPct + 0.40) {
