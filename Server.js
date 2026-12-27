@@ -507,8 +507,14 @@ async function watchExits() {
         for (const [symbol, pos] of Object.entries(activePositions)) {
             if (!botRunning || sellingNow.has(symbol)) continue;
             try {
-                const price = toNum((await exchange.fetchTicker(symbol))?.last);
-                if (price <= 0 || !(pos.entryPrice > 0)) continue;
+                const ticker = await exchange.fetchTicker(symbol);
+                const last = toNum(ticker?.last);
+                if (last <= 0 || !(pos.entryPrice > 0)) continue;
+
+                // Profitto calcolato sul bid (prezzo a cui si vende davvero); stop loss anche sull'ultimo prezzo
+                const bid = toNum(ticker?.bid) || last;
+                const lastPnl = ((last - pos.entryPrice) / pos.entryPrice) * 100;
+                const price = lastPnl <= FIXED_SL_GROSS_PCT ? last : bid;
 
                 pos.currentPrice = price;
                 const exit = decideExit(pos, ((price - pos.entryPrice) / pos.entryPrice) * 100);
@@ -727,7 +733,7 @@ async function runBotLoop() {
                         const totalAmt = toNum(totalBalances[rawCurr]);
                         const freeAmt = toNum(balance.free?.[rawCurr] ?? balance.free?.[cleanCurr]);
                         const ticker = await exchange.fetchTicker(symbol);
-                        const currentPrice = toNum(ticker?.last);
+                        const currentPrice = toNum(ticker?.bid) || toNum(ticker?.last);
                         if (currentPrice <= 0) continue;
 
                         if (!isMeaningfulHolding(totalAmt, currentPrice) || !isMeaningfulHolding(freeAmt, currentPrice)) {
