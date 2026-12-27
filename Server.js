@@ -15,7 +15,7 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: scalping liquidita' + impulso 5m, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: anti-pump morto, Trailing TP + uscita LIMIT, SL -1.90%, anti-churning.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
@@ -41,7 +41,7 @@ const excludedAssets = new Set([
     'RIVER'
 ]);
 
-// ================= PARAMETRI NETTI, SCALPING LIQUIDITA' & IMPULSO REALE (QUOTE USD) =================
+// ================= PARAMETRI NETTI, USCITA REGOLATA & ANTI-PUMP MORTO (QUOTE USD) =================
 const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
@@ -76,12 +76,15 @@ const MIN_QUOTE_VOLUME_USD = 150000;
 const MAX_CANDIDATES_PER_CYCLE = 3;
 const LOOP_SLEEP_MS = 15000;
 
-// Filtro movimento reale sugli ultimi 20 minuti (5m)
+// Filtro movimento reale & anti-fine-corsa sugli ultimi 20 minuti (5m)
 const MIN_AVG_CANDLE_RANGE_5M_PCT = 0.30;
 const MIN_LAST_CANDLE_RANGE_5M_PCT = 0.20;
 const MIN_ACTIVE_BARS_IN_LAST_3 = 3;
-const MIN_POS_IN_RECENT_12_RANGE = 0.50;
-const MIN_VOL_RATIO_5M = 1.60;
+const MIN_POS_IN_RECENT_12_RANGE = 0.45;
+const MAX_POS_IN_RECENT_12_RANGE = 0.85;
+const MAX_RSI_ENTRY = 62;
+const MIN_VOL_RATIO_5M = 1.20;
+const MAX_UPPER_WICK_TO_BODY_RATIO = 2.2;
 
 function toNum(v) {
     const n = Number(v);
@@ -506,7 +509,7 @@ async function evaluateMarketRegime() {
             exchange.fetchOHLCV(btcSymbol, '1h', undefined, 24)
         ]);
         const c15 = (ohlcv15m || []).map(c => c[4]);
-        const c1h = (ohlcv15m || []).length ? (ohlcv1h || []).map(c => c[4]) : [];
+        const c1h = (ohlcv1h || []).map(c => c[4]);
         const p15Now = c15[c15.length - 1] || 0;
         const p15Prev4 = c15[Math.max(0, c15.length - 5)] || p15Now;
         const p1hNow = c1h[c1h.length - 1] || p15Now;
@@ -538,7 +541,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const curPrice = closes5m[closes5m.length - 1];
     if (!curPrice || curPrice <= 0) return { valid: false, score: 0 };
 
-    // Filtro "si muove davvero adesso" (ultimi 20 minuti su 5m)
+    // 1. Filtro "si muove davvero adesso" (ultimi 20 minuti su 5m)
     const last4 = ohlcv5m.slice(-4);
     const avgCandleRangePct = last4.reduce((sum, c) => {
         const high = toNum(c[2]);
@@ -547,25 +550,36 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     }, 0) / last4.length;
     if (avgCandleRangePct < MIN_AVG_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
 
-    // L'ultima candela 5m deve muoversi davvero (niente coin gia' spente)
     const lastBar = ohlcv5m[ohlcv5m.length - 1];
-    const lastBarLow = toNum(lastBar[3]);
-    const lastBarRangePct = lastBarLow > 0 ? ((toNum(lastBar[2]) - lastBarLow) / lastBarLow) * 100 : 0;
+    const lastOpen = toNum(lastBar[1]);
+    const lastHigh = toNum(lastBar[2]);
+    const lastLow = toNum(lastBar[3]);
+    const lastClose = toNum(lastBar[4]);
+    const lastBarRangePct = lastLow > 0 ? ((lastHigh - lastLow) / lastLow) * 100 : 0;
     if (lastBarRangePct < MIN_LAST_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
+
+    // 2. Anti-candela rossa / respinta dall'alto (upper wick lunga su fine corsa)
+    if (lastClose < lastOpen) return { valid: false, score: 0 };
+    const body = Math.max(lastClose - lastOpen, curPrice * 0.0005);
+    const upperWick = Math.max(0, lastHigh - lastClose);
+    if ((upperWick / body) > MAX_UPPER_WICK_TO_BODY_RATIO) return { valid: false, score: 0 };
 
     const last3Vols = vols5m.slice(-3);
     const activeBars = last3Vols.filter(v => v > 0).length;
     if (activeBars < MIN_ACTIVE_BARS_IN_LAST_3) return { valid: false, score: 0 };
 
+    // 3. Evita sia il fondo morto sia il tetto già tirato
     const last12 = ohlcv5m.slice(-12);
     const recentHigh = Math.max(...last12.map(c => toNum(c[2])));
     const recentLow = Math.min(...last12.map(c => toNum(c[3]) || Infinity));
     if (recentHigh > recentLow && Number.isFinite(recentLow)) {
         const posInRange = (curPrice - recentLow) / (recentHigh - recentLow);
-        if (posInRange < MIN_POS_IN_RECENT_12_RANGE) return { valid: false, score: 0 };
+        if (posInRange < MIN_POS_IN_RECENT_12_RANGE || posInRange > MAX_POS_IN_RECENT_12_RANGE) {
+            return { valid: false, score: 0 };
+        }
     }
 
-    // Volume fresco: picco reale sull'ultima o penultima candela 5m
+    // 4. Volume fresco (niente pump con volume in sgonfiamento)
     const avgVol = vols5m.slice(-10, -1).reduce((a, b) => a + b, 0) / 9;
     const volLast = vols5m[vols5m.length - 1] || 0;
     const volPrev = vols5m[vols5m.length - 2] || 0;
@@ -584,7 +598,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const rsi14 = calculateRSI(closes5m, 14);
     const macd = calculateMACD(closes5m, 12, 26, 9);
 
-    if (rsi14 < 45 || rsi14 > 68) return { valid: false, score: 0 };
+    if (rsi14 < 45 || rsi14 > MAX_RSI_ENTRY) return { valid: false, score: 0 };
     if (mom5.pct <= 0.12 || mom10.pct <= 0.20) return { valid: false, score: 0 };
     if (!ema7 || !ema14 || !ema25 || !(ema7 > ema14 && ema14 > ema25)) return { valid: false, score: 0 };
 
