@@ -15,16 +15,19 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: termometro BTC + doppio Fibonacci (2g / ravvicinato), anti-pump morto, Trailing TP + uscita aggressiva in bid, SL -1.90%.";
+let lastLog = "Bot Kraken USD avviato: anti-churn fee, uscita LIMIT più paziente, anti-dump 1h, doppio Fib, SL -1.90%.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
+let consecutiveStops = 0;
+let stopStreakPauseUntil = 0;
+let observedFeeRoundtripPct = null;
 
 let marketContext = {
     regime: 'LATERALE',
     thermometer: 'TIEPIDO',
     thermometerScore: 50,
     canBuy: false,
-    baseGrossTpPct: 2.20,
+    baseGrossTpPct: 2.35,
     btcChg1hGrossPct: 0,
     btcChg3hGrossPct: 0,
     btcTrendOk: false,
@@ -47,37 +50,40 @@ const excludedAssets = new Set([
 // ================= PARAMETRI NETTI, USCITA AGGRESSIVA & ANTI-PUMP MORTO (QUOTE USD) =================
 const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
-const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
-const MIN_GROSS_TP_FLOOR_PCT = 2.20;
+const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.50);
+const MIN_GROSS_TP_FLOOR_PCT = 2.35;
 
-// Trailing TP: si arma a +2.25% e vende se ritraccia di 0.35% dal picco (con cuscinetto anti-quasi-pari)
-const TRAILING_ARM_GROSS_PCT = 2.25;
+// Trailing TP: si arma a +2.40% e vende se ritraccia di 0.35% dal picco (con cuscinetto anti-quasi-pari)
+const TRAILING_ARM_GROSS_PCT = 2.40;
 const TRAILING_STEP_PCT = 0.35;
-const TRAILING_MIN_BUFFER_ABOVE_FEE_PCT = 0.50;
+const TRAILING_MIN_BUFFER_ABOVE_FEE_PCT = 0.65;
 
 const FIXED_SL_GROSS_PCT = -1.90;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
-const LIMIT_SELL_WAIT_MS = 4000;
+const LIMIT_SELL_WAIT_MS = 6000;
 
 const MIN_USD_RESERVE = 0.02;
-const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
-const LIMIT_SELL_SLIPPAGE_PCT = 0.25;
-const MAX_ALLOWED_SPREAD_PCT = 0.55;
-const MIN_BOOK_DEPTH_USD = 800;
-const MIN_BID_ASK_RATIO = 0.80;
+const USE_POST_ONLY_BUY = false;
+const LIMIT_BUY_SLIPPAGE_PCT = 0.00;
+const LIMIT_SELL_SLIPPAGE_PCT = 0.12;
+const MAX_ALLOWED_SPREAD_PCT = 0.50;
+const MIN_BOOK_DEPTH_USD = 900;
+const MIN_BID_ASK_RATIO = 0.85;
 const MIN_TRACKED_POSITION_USD = 0.50;
 const MIN_COIN_AMOUNT_FLOOR = 0.0005;
 
-const POST_SELL_COOLDOWN_MS = 45 * 60 * 1000;
-const POST_STOP_COOLDOWN_MS = 3 * 60 * 60 * 1000;
+const POST_SELL_COOLDOWN_MS = 60 * 60 * 1000;
+const POST_STOP_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+const CONSECUTIVE_STOPS_TO_PAUSE = 2;
+const STOP_STREAK_PAUSE_MS = 90 * 60 * 1000;
 const UNBUYABLE_SYMBOL_COOLDOWN_MS = 3 * 60 * 60 * 1000;
 const SPREAD_STREAK_TO_BLOCK = 3;
 const SPREAD_BLOCK_COOLDOWN_MS = 30 * 60 * 1000;
 
-const TOP_MOVERS_TO_ANALYZE = 18;
-const MIN_RECENT_RANGE_PCT = 1.35;
-const MIN_QUOTE_VOLUME_USD = 150000;
-const MAX_CANDIDATES_PER_CYCLE = 3;
+const TOP_MOVERS_TO_ANALYZE = 16;
+const MIN_RECENT_RANGE_PCT = 1.45;
+const MIN_QUOTE_VOLUME_USD = 180000;
+const MAX_CANDIDATES_PER_CYCLE = 2;
 const LOOP_SLEEP_MS = 15000;
 
 // Filtro movimento reale & anti-fine-corsa sugli ultimi 20 minuti (5m)
@@ -87,8 +93,14 @@ const MIN_ACTIVE_BARS_IN_LAST_3 = 3;
 const MIN_POS_IN_RECENT_12_RANGE = 0.45;
 const MAX_POS_IN_RECENT_12_RANGE = 0.85;
 const MAX_RSI_ENTRY = 62;
-const MIN_VOL_RATIO_5M = 1.20;
-const MAX_UPPER_WICK_TO_BODY_RATIO = 2.2;
+const MIN_VOL_RATIO_5M = 1.25;
+const MAX_UPPER_WICK_TO_BODY_RATIO = 2.1;
+
+// Anti-post-dump 1h & anti-estensione 5m
+const DUMP_LOOKBACK_1H = 10;
+const MAX_DUMP_DROP_1H_PCT = 6.5;
+const MAX_DIST_FROM_EMA14_5M_PCT = 1.35;
+const MAX_BAR_TO_AVG_RANGE_RATIO = 2.7;
 
 // Parametri doppio Fibonacci (avviso BUY / NO BUY)
 const FIB_2D_CANDLES_1H = 48;          // ~2 giorni su 1h
@@ -122,9 +134,17 @@ function isMeaningfulHolding(amount, priceUsd) {
     return amount >= 0.01;
 }
 
+function getEffectiveFeeRoundtripPct() {
+    const base = Number.isFinite(EST_FEE_ROUNDTRIP_PCT) ? EST_FEE_ROUNDTRIP_PCT : 1.20;
+    if (Number.isFinite(observedFeeRoundtripPct) && observedFeeRoundtripPct > 0) {
+        return Math.max(base, observedFeeRoundtripPct);
+    }
+    return base;
+}
+
 function computeRequiredGrossTpPct(spreadPct = 0.25) {
-    const fee = Number.isFinite(EST_FEE_ROUNDTRIP_PCT) ? EST_FEE_ROUNDTRIP_PCT : 1.20;
-    const net = Number.isFinite(MIN_NET_PROFIT_PCT) ? MIN_NET_PROFIT_PCT : 0.35;
+    const fee = getEffectiveFeeRoundtripPct();
+    const net = Number.isFinite(MIN_NET_PROFIT_PCT) ? MIN_NET_PROFIT_PCT : 0.50;
     const req = fee + net + Math.max(0, spreadPct);
     return Math.max(MIN_GROSS_TP_FLOOR_PCT, Number(req.toFixed(2)));
 }
@@ -201,6 +221,25 @@ function clearSpreadSkip(symbol) {
     if (spreadSkipStreak[symbol]) delete spreadSkipStreak[symbol];
 }
 
+async function refreshObservedFeeRoundtrip() {
+    try {
+        const trades = await exchange.fetchMyTrades(undefined, undefined, 20);
+        if (!Array.isArray(trades) || trades.length < 4) return;
+        const ratios = [];
+        for (const t of trades) {
+            const cost = toNum(t?.cost);
+            const fee = toNum(t?.fee?.cost);
+            if (cost > 0 && fee > 0) {
+                ratios.push((fee / cost) * 100);
+            }
+        }
+        if (ratios.length >= 4) {
+            const avgLegPct = ratios.reduce((a, b) => a + b, 0) / ratios.length;
+            observedFeeRoundtripPct = Number((avgLegPct * 2).toFixed(2));
+        }
+    } catch (e) {}
+}
+
 // ================= FIBONACCI (2 GIORNI + RAVVICINATO) =================
 
 function computeFibLevels(ohlcv, lookback = 36) {
@@ -269,6 +308,26 @@ function evaluateDualFibonacciGate(ohlcv5m, ohlcv1h) {
     };
 }
 
+function hasRecent1hDump(ohlcv1h) {
+    if (!Array.isArray(ohlcv1h) || ohlcv1h.length < DUMP_LOOKBACK_1H) return false;
+    const slice = ohlcv1h.slice(-DUMP_LOOKBACK_1H);
+    let peak = -Infinity;
+    let troughAfterPeak = Infinity;
+    for (const c of slice) {
+        const h = toNum(c[2]);
+        const l = toNum(c[3]);
+        if (h > peak) {
+            peak = h;
+            troughAfterPeak = l > 0 ? l : Infinity;
+        } else if (l > 0 && l < troughAfterPeak) {
+            troughAfterPeak = l;
+        }
+    }
+    if (!Number.isFinite(peak) || peak <= 0 || !Number.isFinite(troughAfterPeak)) return false;
+    const dropPct = ((peak - troughAfterPeak) / peak) * 100;
+    return dropPct >= MAX_DUMP_DROP_1H_PCT;
+}
+
 // ================= DASHBOARD MINIMALE =================
 
 function renderOpenPositionsHtml() {
@@ -310,7 +369,7 @@ app.get('/', (req, res) => {
             <head><title>Cryptobot39 USD</title></head>
             <body style="font-family: Arial; padding: 20px; background: #111; color: #fff;">
                 <h2>Posizioni & TP Lordo (USD)</h2>
-                <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'} | TP min: +${tpFloor.toFixed(2)}% | Trail: +${TRAILING_ARM_GROSS_PCT.toFixed(2)}% (-${TRAILING_STEP_PCT.toFixed(2)}%) | SL: ${FIXED_SL_GROSS_PCT.toFixed(2)}%</p>
+                <p style="color:${color};">${marketContext.label} | ${botRunning ? 'ATTIVO' : 'FERMO'} | Fee A/R: ${getEffectiveFeeRoundtripPct().toFixed(2)}% | TP min: +${tpFloor.toFixed(2)}% | Trail: +${TRAILING_ARM_GROSS_PCT.toFixed(2)}% (-${TRAILING_STEP_PCT.toFixed(2)}%) | SL: ${FIXED_SL_GROSS_PCT.toFixed(2)}%</p>
                 ${renderOpenPositionsHtml()}
             </body>
         </html>
@@ -322,11 +381,15 @@ app.get('/api/positions', (req, res) => {
         success: true,
         quote: 'USD',
         estFeeRoundtripPct: EST_FEE_ROUNDTRIP_PCT,
+        observedFeeRoundtripPct,
+        effectiveFeeRoundtripPct: getEffectiveFeeRoundtripPct(),
         minNetProfitPct: MIN_NET_PROFIT_PCT,
         trailingArmGrossPct: TRAILING_ARM_GROSS_PCT,
         trailingStepPct: TRAILING_STEP_PCT,
         trailingMinBufferAboveFeePct: TRAILING_MIN_BUFFER_ABOVE_FEE_PCT,
         fixedSlGrossPct: FIXED_SL_GROSS_PCT,
+        consecutiveStops,
+        stopStreakPauseUntil,
         lastLog,
         marketContext,
         positions: activePositions,
@@ -391,6 +454,8 @@ app.post('/api/pause', (req, res) => {
 
 app.post('/api/resume', (req, res) => {
     botRunning = true;
+    consecutiveStops = 0;
+    stopStreakPauseUntil = 0;
     lastLog = 'Bot riattivato via API.';
     res.json({ success: true, botRunning, message: lastLog });
 });
@@ -668,6 +733,8 @@ async function evaluateMarketRegime() {
 function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, regime) {
     if (!ohlcv5m || ohlcv5m.length < 26 || !ohlcv15m || ohlcv15m.length < 15) return { valid: false, score: 0 };
 
+    if (hasRecent1hDump(ohlcv1h)) return { valid: false, score: 0, fibReason: 'dump 1h recente' };
+
     const fibGate = evaluateDualFibonacciGate(ohlcv5m, ohlcv1h);
     if (!fibGate.ok) return { valid: false, score: 0, fibReason: fibGate.reason };
 
@@ -692,6 +759,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, regime) {
     const lastClose = toNum(lastBar[4]);
     const lastBarRangePct = lastLow > 0 ? ((lastHigh - lastLow) / lastLow) * 100 : 0;
     if (lastBarRangePct < MIN_LAST_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
+    if (avgCandleRangePct > 0 && (lastBarRangePct / avgCandleRangePct) > MAX_BAR_TO_AVG_RANGE_RATIO) return { valid: false, score: 0 };
 
     if (lastClose < lastOpen) return { valid: false, score: 0 };
     const body = Math.max(lastClose - lastOpen, curPrice * 0.0005);
@@ -730,6 +798,7 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, regime) {
     const rsi14 = calculateRSI(closes5m, 14);
     const macd = calculateMACD(closes5m, 12, 26, 9);
 
+    if (ema14 && ((curPrice - ema14) / ema14) * 100 > MAX_DIST_FROM_EMA14_5M_PCT) return { valid: false, score: 0 };
     if (rsi14 < 45 || rsi14 > MAX_RSI_ENTRY) return { valid: false, score: 0 };
     if (mom5.pct <= 0.12 || mom10.pct <= 0.20) return { valid: false, score: 0 };
     if (!ema7 || !ema14 || !ema25 || !(ema7 > ema14 && ema14 > ema25)) return { valid: false, score: 0 };
@@ -753,11 +822,14 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, regime) {
 // ================= CICLO PRINCIPALE =================
 
 async function runBotLoop() {
+    let cycleCount = 0;
     while (true) {
         try {
             if (botRunning) {
+                cycleCount++;
                 const now = new Date().toLocaleString();
                 await exchange.loadMarkets();
+                if (cycleCount % 20 === 1) await refreshObservedFeeRoundtrip();
 
                 const allUsdAltSymbols = Object.keys(exchange.markets).filter(sym => {
                     const m = exchange.markets[sym];
@@ -830,7 +902,7 @@ async function runBotLoop() {
                         let isStopLoss = false;
                         let reason = '';
 
-                        const minTrailingGrossExit = EST_FEE_ROUNDTRIP_PCT + TRAILING_MIN_BUFFER_ABOVE_FEE_PCT;
+                        const minTrailingGrossExit = getEffectiveFeeRoundtripPct() + TRAILING_MIN_BUFFER_ABOVE_FEE_PCT;
 
                         if (pnlGrossPct <= FIXED_SL_GROSS_PCT) {
                             shouldSell = true;
@@ -850,6 +922,15 @@ async function runBotLoop() {
                                 console.log(`[SELL OK] ${symbol} (${reason}) PnL ${pnlGrossPct.toFixed(2)}% ID: ${sellRes?.id || 'n/d'}`);
                                 lastLog = `Venduto ${symbol} (${reason}) -> saldo resta in USD`;
                                 delete activePositions[symbol];
+                                if (isStopLoss) {
+                                    consecutiveStops++;
+                                    if (consecutiveStops >= CONSECUTIVE_STOPS_TO_PAUSE) {
+                                        stopStreakPauseUntil = Date.now() + STOP_STREAK_PAUSE_MS;
+                                        console.log(`[PAUSA ANTI-CHURN] ${consecutiveStops} stop consecutivi: pausa buy per ${Math.round(STOP_STREAK_PAUSE_MS / 60000)}m`);
+                                    }
+                                } else {
+                                    consecutiveStops = 0;
+                                }
                                 setAssetCooldown(cleanCurr, isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, reason);
                                 await new Promise(r => setTimeout(r, 1500));
                                 balance = await exchange.fetchBalance();
@@ -873,9 +954,10 @@ async function runBotLoop() {
                 activeMoversCount = moversToScan.length;
 
                 const spendableUsd = usdBalance - MIN_USD_RESERVE;
-                console.log(`[${now}] USD free: ${usdBalance.toFixed(2)} (used: ${usedUsd.toFixed(2)}, tot: ${totalUsd.toFixed(2)}) | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
+                const inStopPause = Date.now() < stopStreakPauseUntil;
+                console.log(`[${now}] USD free: ${usdBalance.toFixed(2)} (used: ${usedUsd.toFixed(2)}, tot: ${totalUsd.toFixed(2)}) | Fee A/R: ${getEffectiveFeeRoundtripPct().toFixed(2)}% | Movers: ${activeMoversCount}/${scannedSymbolsCount} | ${marketContext.label}`);
 
-                if (!marketContext.canBuy || spendableUsd <= 0) {
+                if (!marketContext.canBuy || spendableUsd <= 0 || inStopPause) {
                     await new Promise(r => setTimeout(r, LOOP_SLEEP_MS));
                     continue;
                 }
@@ -925,7 +1007,8 @@ async function runBotLoop() {
                     if (!formattedAmount || formattedAmount <= 0 || (minAmount > 0 && formattedAmount < minAmount)) continue;
 
                     try {
-                        const orderRes = await exchange.createOrder(cand.symbol, 'limit', 'buy', formattedAmount, limitPrice);
+                        const orderParams = USE_POST_ONLY_BUY ? { postOnly: true } : undefined;
+                        const orderRes = await exchange.createOrder(cand.symbol, 'limit', 'buy', formattedAmount, limitPrice, orderParams);
                         if (!orderRes?.id) { blockSymbolForBuy(cand.symbol, 'nessun orderId'); continue; }
 
                         await new Promise(r => setTimeout(r, 2500));
@@ -967,6 +1050,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Trailing TP USD (Termometro BTC + Doppio Fib + Bid Aggressivo, SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
+    console.log(`Server Trailing TP USD (Anti-Churn Fee + Bid Paziente + Anti-Dump 1h, SL -1.90%, arm +2.40%) in ascolto sulla porta ${PORT}`);
     setTimeout(() => runBotLoop(), 3000);
 });
