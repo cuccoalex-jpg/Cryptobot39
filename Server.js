@@ -15,25 +15,27 @@ const exchange = new ccxt.kraken({
 });
 
 let botRunning = true;
-let lastLog = "Bot Kraken USD avviato: anti-pump morto, Trailing TP protetto + uscita LIMIT, SL -1.90%, anti-churning.";
+let lastLog = "Bot Kraken USD avviato: termometro BTC + doppio Fibonacci (2g / ravvicinato), anti-pump morto, Trailing TP + uscita aggressiva in bid, SL -1.90%.";
 let scannedSymbolsCount = 0;
 let activeMoversCount = 0;
 
 let marketContext = {
     regime: 'LATERALE',
+    thermometer: 'TIEPIDO',
+    thermometerScore: 50,
     canBuy: false,
     baseGrossTpPct: 2.20,
     btcChg1hGrossPct: 0,
     btcChg3hGrossPct: 0,
     btcTrendOk: false,
-    label: "MERCATO: IN ANALISI"
+    btcFib2dPos: null,
+    label: "TERMOMETRO BTC: IN ANALISI"
 };
 
 let activePositions = {};
 let assetCooldowns = {};
 let blockedBuySymbols = {};
 let spreadSkipStreak = {};
-const sellingNow = new Set();
 
 const excludedAssets = new Set([
     'BTC', 'XBT', 'XXBT',
@@ -42,7 +44,7 @@ const excludedAssets = new Set([
     'RIVER'
 ]);
 
-// ================= PARAMETRI NETTI, USCITA REGOLATA & ANTI-PUMP MORTO (QUOTE USD) =================
+// ================= PARAMETRI NETTI, USCITA AGGRESSIVA & ANTI-PUMP MORTO (QUOTE USD) =================
 const QUOTE_CODES = ['USD', 'ZUSD'];
 const EST_FEE_ROUNDTRIP_PCT = Number(process.env.EST_FEE_ROUNDTRIP_PCT || 1.20);
 const MIN_NET_PROFIT_PCT = Number(process.env.MIN_NET_PROFIT_PCT || 0.35);
@@ -52,17 +54,14 @@ const MIN_GROSS_TP_FLOOR_PCT = 2.20;
 const TRAILING_ARM_GROSS_PCT = 2.25;
 const TRAILING_STEP_PCT = 0.35;
 const TRAILING_MIN_BUFFER_ABOVE_FEE_PCT = 0.50;
-const STRONG_TP_EXTRA_PCT = 3.0;
 
 const FIXED_SL_GROSS_PCT = -1.90;
 const MIN_HOLD_SECONDS_FOR_TP = 30;
-const LIMIT_SELL_WAIT_MS = 12000;
-const EXIT_CHECK_MS = 5000;
+const LIMIT_SELL_WAIT_MS = 4000;
 
 const MIN_USD_RESERVE = 0.02;
-const BUY_BALANCE_FRACTION = 0.98;
 const LIMIT_BUY_SLIPPAGE_PCT = 0.03;
-const LIMIT_SELL_SLIPPAGE_PCT = 0.05;
+const LIMIT_SELL_SLIPPAGE_PCT = 0.25;
 const MAX_ALLOWED_SPREAD_PCT = 0.55;
 const MIN_BOOK_DEPTH_USD = 800;
 const MIN_BID_ASK_RATIO = 0.80;
@@ -91,6 +90,14 @@ const MAX_RSI_ENTRY = 62;
 const MIN_VOL_RATIO_5M = 1.20;
 const MAX_UPPER_WICK_TO_BODY_RATIO = 2.2;
 
+// Parametri doppio Fibonacci (avviso BUY / NO BUY)
+const FIB_2D_CANDLES_1H = 48;          // ~2 giorni su 1h
+const FIB_NEAR_CANDLES_5M = 36;        // ~3 ore su 5m (ravvicinato)
+const FIB_2D_MIN_RATIO = 0.236;        // sotto = breakdown
+const FIB_2D_MAX_RATIO = 1.05;         // oltre = estensione estrema / rischio scarico
+const FIB_NEAR_MIN_RATIO = 0.236;      // sotto = debolezza locale
+const FIB_NEAR_MAX_RATIO = 0.92;       // sopra = troppo vicino al tetto locale
+
 function toNum(v) {
     const n = Number(v);
     return Number.isFinite(n) ? n : 0;
@@ -98,9 +105,9 @@ function toNum(v) {
 
 function normalizeAssetCode(rawCurrency) {
     if (!rawCurrency) return '';
-    const clean = String(rawCurrency).toUpperCase();
-    const alias = { XBT: 'BTC', XXBT: 'BTC', XETH: 'ETH', ZUSD: 'USD', ZEUR: 'EUR' };
-    return alias[clean] || clean;
+    let clean = String(rawCurrency).toUpperCase().replace(/^[XZ]/, '');
+    if (clean === 'XBT') clean = 'BTC';
+    return clean;
 }
 
 function isExcludedAsset(rawOrCleanCurrency) {
@@ -192,6 +199,74 @@ function recordSpreadSkip(symbol, spreadPct) {
 
 function clearSpreadSkip(symbol) {
     if (spreadSkipStreak[symbol]) delete spreadSkipStreak[symbol];
+}
+
+// ================= FIBONACCI (2 GIORNI + RAVVICINATO) =================
+
+function computeFibLevels(ohlcv, lookback = 36) {
+    if (!Array.isArray(ohlcv) || ohlcv.length < 10) return null;
+    const slice = ohlcv.slice(-lookback);
+    let swingLow = Infinity;
+    let swingHigh = -Infinity;
+
+    for (const c of slice) {
+        const l = toNum(c[3]);
+        const h = toNum(c[2]);
+        if (l > 0 && l < swingLow) swingLow = l;
+        if (h > swingHigh) swingHigh = h;
+    }
+
+    const lastClose = toNum(slice[slice.length - 1]?.[4]);
+    if (!Number.isFinite(swingLow) || !Number.isFinite(swingHigh) || swingHigh <= swingLow || lastClose <= 0) {
+        return null;
+    }
+
+    const diff = swingHigh - swingLow;
+    const rangePct = (diff / swingLow) * 100;
+    const ratio = (lastClose - swingLow) / diff;
+
+    return {
+        swingLow,
+        swingHigh,
+        lastClose,
+        rangePct,
+        ratio,
+        fib0382: swingHigh - diff * 0.382,
+        fib0500: swingHigh - diff * 0.500,
+        fib0618: swingHigh - diff * 0.618,
+        fib0786: swingHigh - diff * 0.786
+    };
+}
+
+function evaluateDualFibonacciGate(ohlcv5m, ohlcv1h) {
+    const fib2d = computeFibLevels(ohlcv1h, FIB_2D_CANDLES_1H);
+    const fibNear = computeFibLevels(ohlcv5m, FIB_NEAR_CANDLES_5M);
+
+    if (!fib2d || !fibNear) {
+        return { ok: false, reason: 'fib non disponibile', fib2d, fibNear };
+    }
+    if (fib2d.ratio < FIB_2D_MIN_RATIO) {
+        return { ok: false, reason: `fib2d breakdown (${fib2d.ratio.toFixed(2)})`, fib2d, fibNear };
+    }
+    if (fib2d.ratio > FIB_2D_MAX_RATIO) {
+        return { ok: false, reason: `fib2d esteso/scarico (${fib2d.ratio.toFixed(2)})`, fib2d, fibNear };
+    }
+    if (fibNear.ratio < FIB_NEAR_MIN_RATIO) {
+        return { ok: false, reason: `fibNear debole (${fibNear.ratio.toFixed(2)})`, fib2d, fibNear };
+    }
+    if (fibNear.ratio > FIB_NEAR_MAX_RATIO) {
+        return { ok: false, reason: `fibNear sul tetto (${fibNear.ratio.toFixed(2)})`, fib2d, fibNear };
+    }
+    if (fib2d.ratio < 0.382 && fibNear.ratio < 0.50) {
+        return { ok: false, reason: `fib2d/near deboli (${fib2d.ratio.toFixed(2)}/${fibNear.ratio.toFixed(2)})`, fib2d, fibNear };
+    }
+
+    return {
+        ok: true,
+        reason: `OK 2d:${fib2d.ratio.toFixed(2)} near:${fibNear.ratio.toFixed(2)}`,
+        fib2d,
+        fibNear
+    };
 }
 
 // ================= DASHBOARD MINIMALE =================
@@ -447,7 +522,7 @@ async function evaluateOrderBook(symbol, side = 'buy', trackSpread = false) {
     }
 }
 
-// ================= USCITA LIMIT PAZIENTE (MARKET SOLO SU STOP LOSS) =================
+// ================= USCITA AGGRESSIVA IN BID (MARKET SOLO SU STOP LOSS O FALLBACK) =================
 
 async function sellPosition(symbol, freeAmt, isStopLoss) {
     const sellAmt = Number(exchange.amountToPrecision(symbol, freeAmt));
@@ -459,95 +534,33 @@ async function sellPosition(symbol, freeAmt, isStopLoss) {
 
     try {
         const book = await evaluateOrderBook(symbol, 'sell', false);
-        // Anche con spread largo o book sottile si prova a vendere al miglior bid
-        const targetPrice = book.bestBid > 0
+        const targetPrice = book.ok && book.bestBid > 0
             ? Number(exchange.priceToPrecision(symbol, book.bestBid * (1 - LIMIT_SELL_SLIPPAGE_PCT / 100)))
             : null;
+
         if (targetPrice && targetPrice > 0) {
             const order = await exchange.createOrder(symbol, 'limit', 'sell', amt, targetPrice);
             await new Promise(r => setTimeout(r, LIMIT_SELL_WAIT_MS));
+
             let finalOrder = order;
             try { finalOrder = await exchange.fetchOrder(order.id, symbol); } catch (e) {}
-            if (finalOrder?.status === 'closed') return finalOrder;
-            try { await exchange.cancelOrder(order.id, symbol); } catch (e) {}
-            if (toNum(finalOrder?.filled) >= amt * 0.95) return finalOrder;
-            return null;
-        }
-    } catch (e) {
-        console.log(`Errore vendita ${symbol}:`, e.message);
-    }
-    return null;
-}
 
-// ================= CONTROLLO USCITE (SEPARATO DALLO SCREENING) =================
-
-function decideExit(pos, pnl) {
-    const held = (Date.now() - pos.time) / 1000;
-    pos.pnlGrossPct = pnl;
-    pos.peakPnlPct = Math.max(toNum(pos.peakPnlPct), pnl);
-    pos.trailingArmed = Boolean(pos.trailingArmed) || pos.peakPnlPct >= TRAILING_ARM_GROSS_PCT;
-
-    if (pnl <= FIXED_SL_GROSS_PCT) {
-        return { isStopLoss: true, reason: `STOP LOSS (${pnl.toFixed(2)}%)` };
-    }
-    if (held < MIN_HOLD_SECONDS_FOR_TP) return null;
-
-    const floor = EST_FEE_ROUNDTRIP_PCT + TRAILING_MIN_BUFFER_ABOVE_FEE_PCT;
-    if (pos.trailingArmed && pnl <= Math.max(pos.peakPnlPct - TRAILING_STEP_PCT, floor)) {
-        return { isStopLoss: false, reason: `TRAILING TP (picco +${pos.peakPnlPct.toFixed(2)}%, uscita ${pnl.toFixed(2)}%)` };
-    }
-    if (pnl >= pos.targetGrossTpPct + STRONG_TP_EXTRA_PCT) {
-        return { isStopLoss: false, reason: `TP FORTE (+${pnl.toFixed(2)}%)` };
-    }
-    return null;
-}
-
-async function watchExits() {
-    while (true) {
-        for (const [symbol, pos] of Object.entries(activePositions)) {
-            if (!botRunning || sellingNow.has(symbol)) continue;
-            try {
-                const ticker = await exchange.fetchTicker(symbol);
-                const last = toNum(ticker?.last);
-                if (last <= 0 || !(pos.entryPrice > 0)) continue;
-
-                // Profitto calcolato sul bid (prezzo a cui si vende davvero); stop loss anche sull'ultimo prezzo
-                const bid = toNum(ticker?.bid) || last;
-                const lastPnl = ((last - pos.entryPrice) / pos.entryPrice) * 100;
-                const price = lastPnl <= FIXED_SL_GROSS_PCT ? last : bid;
-
-                pos.currentPrice = price;
-                const exit = decideExit(pos, ((price - pos.entryPrice) / pos.entryPrice) * 100);
-                if (!exit) continue;
-
-                sellingNow.add(symbol);
-                try {
-                    const balance = await exchange.fetchBalance();
-                    const base = symbol.split('/')[0];
-                    const freeAmt = toNum(balance.free?.[base]);
-                    if (!isMeaningfulHolding(freeAmt, price)) continue;
-
-                    const sellRes = await sellPosition(symbol, freeAmt, exit.isStopLoss);
-                    if (sellRes) {
-                        console.log(`[SELL OK] ${symbol} (${exit.reason}) ID: ${sellRes?.id || 'n/d'}`);
-                        lastLog = `Venduto ${symbol} (${exit.reason}) -> saldo resta in USD`;
-                        delete activePositions[symbol];
-                        setAssetCooldown(symbol, exit.isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, exit.reason);
-                    } else {
-                        console.log(`[SELL RETRY] ${symbol}: limit non eseguito, riprovo`);
-                    }
-                } finally {
-                    sellingNow.delete(symbol);
-                }
-            } catch (e) {
-                console.log(`Errore uscita ${symbol}:`, e.message);
+            if (finalOrder?.status === 'closed' || toNum(finalOrder?.filled) >= amt * 0.95) {
+                return finalOrder;
             }
+
+            try { await exchange.cancelOrder(order.id, symbol); } catch (e) {}
+
+            const remaining = Math.max(0, amt - toNum(finalOrder?.filled));
+            const marketAmt = Number(exchange.amountToPrecision(symbol, remaining > 0 ? remaining : amt)) || (remaining > 0 ? remaining : amt);
+            return await exchange.createOrder(symbol, 'market', 'sell', marketAmt);
         }
-        await new Promise(r => setTimeout(r, EXIT_CHECK_MS));
-    }
+    } catch (e) {}
+
+    return await exchange.createOrder(symbol, 'market', 'sell', amt);
 }
 
-// ================= SCREENING & REGIME (USD) =================
+// ================= SCREENING & TERMOMETRO BTC (USD) =================
 
 function selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap) {
     const movers = [];
@@ -577,12 +590,17 @@ function selectActiveMoversFromTickers(allUsdAltSymbols, tickersMap) {
 async function evaluateMarketRegime() {
     const btcSymbol = exchange.markets['BTC/USD'] ? 'BTC/USD' : (exchange.markets['XBT/USD'] ? 'XBT/USD' : null);
     if (!btcSymbol) {
-        return { regime: 'LATERALE', canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25), btcChg1hGrossPct: 0, btcChg3hGrossPct: 0, btcTrendOk: true, label: "BTC ND -> LATERALE" };
+        return {
+            regime: 'LATERALE', thermometer: 'TIEPIDO', thermometerScore: 50,
+            canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25),
+            btcChg1hGrossPct: 0, btcChg3hGrossPct: 0, btcTrendOk: true, btcFib2dPos: null,
+            label: "TERMOMETRO BTC: ND (TIEPIDO)"
+        };
     }
     try {
         const [ohlcv15m, ohlcv1h] = await Promise.all([
             exchange.fetchOHLCV(btcSymbol, '15m', undefined, 32),
-            exchange.fetchOHLCV(btcSymbol, '1h', undefined, 24)
+            exchange.fetchOHLCV(btcSymbol, '1h', undefined, FIB_2D_CANDLES_1H)
         ]);
         const c15 = (ohlcv15m || []).map(c => c[4]);
         const c1h = (ohlcv1h || []).map(c => c[4]);
@@ -595,29 +613,70 @@ async function evaluateMarketRegime() {
         const chg3hGrossPct = p1hPrev3 > 0 ? ((p1hNow - p1hPrev3) / p1hPrev3) * 100 : 0;
         const ema7_15m = calculateEMA(c15, 7);
         const ema14_15m = calculateEMA(c15, 14);
-        const btcTrendOk = !(chg1hGrossPct < -0.35 || (ema7_15m && ema14_15m && ema7_15m < ema14_15m && chg1hGrossPct < -0.15));
+        const ema21_15m = calculateEMA(c15, 21);
+        const fibBtc2d = computeFibLevels(ohlcv1h, FIB_2D_CANDLES_1H);
+        const btcFib2dPos = fibBtc2d ? Number(fibBtc2d.ratio.toFixed(2)) : null;
 
-        if (chg1hGrossPct <= -0.85 || chg3hGrossPct <= -1.60) {
-            return { regime: 'SFAVOREVOLE', canBuy: false, baseGrossTpPct: computeRequiredGrossTpPct(0.30), btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct, btcTrendOk: false, label: `BTC SFAVOREVOLE (1h ${chg1hGrossPct.toFixed(2)}%) -> NO BUY` };
+        let score = 50;
+        if (chg1hGrossPct >= 0.40) score += 15; else if (chg1hGrossPct <= -0.60) score -= 22; else score += chg1hGrossPct * 12;
+        if (chg3hGrossPct >= 0.50) score += 12; else if (chg3hGrossPct <= -1.10) score -= 20; else score += chg3hGrossPct * 6;
+        if (ema7_15m && ema14_15m && ema21_15m) {
+            if (ema7_15m > ema14_15m && ema14_15m > ema21_15m) score += 12;
+            else if (ema7_15m < ema14_15m && ema14_15m < ema21_15m) score -= 14;
         }
-        if (chg1hGrossPct >= 0.30 && chg3hGrossPct >= 0.35) {
-            return { regime: 'FAVOREVOLE', canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.20), btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct, btcTrendOk: true, label: `BTC FAVOREVOLE (1h +${chg1hGrossPct.toFixed(2)}%) -> BUY LIMIT` };
+        if (fibBtc2d && fibBtc2d.ratio < 0.20) score -= 12;
+        score = Math.max(0, Math.min(100, Math.round(score)));
+
+        const btcTrendOk = score >= 42;
+
+        if (score < 32 || (fibBtc2d && fibBtc2d.ratio < 0.12 && chg1hGrossPct < -0.50)) {
+            return {
+                regime: 'SFAVOREVOLE', thermometer: 'GELIDO', thermometerScore: score,
+                canBuy: false, baseGrossTpPct: computeRequiredGrossTpPct(0.30),
+                btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct,
+                btcTrendOk: false, btcFib2dPos,
+                label: `TERMOMETRO BTC: GELIDO (${score}/100, 1h ${chg1hGrossPct.toFixed(2)}%) -> NO BUY`
+            };
         }
-        return { regime: 'LATERALE', canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25), btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct, btcTrendOk, label: `BTC LATERALE (1h ${chg1hGrossPct.toFixed(2)}%) -> BUY LIMIT` };
+        if (score >= 68) {
+            return {
+                regime: 'FAVOREVOLE', thermometer: 'CALDO', thermometerScore: score,
+                canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.20),
+                btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct,
+                btcTrendOk: true, btcFib2dPos,
+                label: `TERMOMETRO BTC: CALDO (${score}/100, 1h +${chg1hGrossPct.toFixed(2)}%) -> FIB GATE`
+            };
+        }
+        const therm = score < 46 ? 'FREDDO' : 'TIEPIDO';
+        return {
+            regime: 'LATERALE', thermometer: therm, thermometerScore: score,
+            canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25),
+            btcChg1hGrossPct: chg1hGrossPct, btcChg3hGrossPct: chg3hGrossPct,
+            btcTrendOk, btcFib2dPos,
+            label: `TERMOMETRO BTC: ${therm} (${score}/100, 1h ${chg1hGrossPct.toFixed(2)}%) -> FIB GATE`
+        };
     } catch (e) {
-        return { regime: 'LATERALE', canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25), btcChg1hGrossPct: 0, btcChg3hGrossPct: 0, btcTrendOk: true, label: "BTC LATERALE (fallback)" };
+        return {
+            regime: 'LATERALE', thermometer: 'TIEPIDO', thermometerScore: 50,
+            canBuy: true, baseGrossTpPct: computeRequiredGrossTpPct(0.25),
+            btcChg1hGrossPct: 0, btcChg3hGrossPct: 0, btcTrendOk: true, btcFib2dPos: null,
+            label: "TERMOMETRO BTC: FALLBACK (TIEPIDO)"
+        };
     }
 }
 
-function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
+function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, regime) {
     if (!ohlcv5m || ohlcv5m.length < 26 || !ohlcv15m || ohlcv15m.length < 15) return { valid: false, score: 0 };
+
+    const fibGate = evaluateDualFibonacciGate(ohlcv5m, ohlcv1h);
+    if (!fibGate.ok) return { valid: false, score: 0, fibReason: fibGate.reason };
+
     const closes5m = ohlcv5m.map(c => c[4]);
     const vols5m = ohlcv5m.map(c => c[5] || 0);
     const closes15m = ohlcv15m.map(c => c[4]);
     const curPrice = closes5m[closes5m.length - 1];
     if (!curPrice || curPrice <= 0) return { valid: false, score: 0 };
 
-    // 1. Filtro "si muove davvero adesso" (ultimi 20 minuti su 5m)
     const last4 = ohlcv5m.slice(-4);
     const avgCandleRangePct = last4.reduce((sum, c) => {
         const high = toNum(c[2]);
@@ -634,7 +693,6 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const lastBarRangePct = lastLow > 0 ? ((lastHigh - lastLow) / lastLow) * 100 : 0;
     if (lastBarRangePct < MIN_LAST_CANDLE_RANGE_5M_PCT) return { valid: false, score: 0 };
 
-    // 2. Anti-candela rossa / respinta dall'alto (upper wick lunga su fine corsa)
     if (lastClose < lastOpen) return { valid: false, score: 0 };
     const body = Math.max(lastClose - lastOpen, curPrice * 0.0005);
     const upperWick = Math.max(0, lastHigh - lastClose);
@@ -644,7 +702,6 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     const activeBars = last3Vols.filter(v => v > 0).length;
     if (activeBars < MIN_ACTIVE_BARS_IN_LAST_3) return { valid: false, score: 0 };
 
-    // 3. Evita sia il fondo morto sia il tetto già tirato
     const last12 = ohlcv5m.slice(-12);
     const recentHigh = Math.max(...last12.map(c => toNum(c[2])));
     const recentLow = Math.min(...last12.map(c => toNum(c[3]) || Infinity));
@@ -655,7 +712,6 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
         }
     }
 
-    // 4. Volume fresco (niente pump con volume in sgonfiamento)
     const avgVol = vols5m.slice(-10, -1).reduce((a, b) => a + b, 0) / 9;
     const volLast = vols5m[vols5m.length - 1] || 0;
     const volPrev = vols5m[vols5m.length - 2] || 0;
@@ -687,13 +743,14 @@ function analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, regime) {
     if (mom5.pct > 0.20) { bullSignals++; score += Math.min(2.0, mom5.pct * 1.5); }
     if (macd && macd.isBullish) { bullSignals++; score += 1.8; }
     if (volRatio >= 1.40) { bullSignals++; score += Math.min(3.0, volRatio); }
+    if (fibGate.fibNear.ratio >= 0.382 && fibGate.fibNear.ratio <= 0.786) score += 1.5;
 
     const minSignalsRequired = regime === 'FAVOREVOLE' ? 6 : 7;
     if (bullSignals < minSignalsRequired) return { valid: false, score: 0 };
-    return { valid: true, score: score + avgCandleRangePct + lastBarRangePct };
+    return { valid: true, score: score + avgCandleRangePct + lastBarRangePct, fibReason: fibGate.reason };
 }
 
-// ================= CICLO PRINCIPALE (RESTA IN USD, NESSUN RIENTRO AUTOMATICO IN EUR) =================
+// ================= CICLO PRINCIPALE =================
 
 async function runBotLoop() {
     while (true) {
@@ -726,14 +783,12 @@ async function runBotLoop() {
                         ? `${cleanCurr}/USD`
                         : (exchange.markets[`${rawCurr}/USD`] ? `${rawCurr}/USD` : null);
                     if (!symbol) continue;
-                    // Vendita in corso: non toccare la posizione
-                    if (sellingNow.has(symbol)) { trackedSet.add(symbol); continue; }
 
                     try {
                         const totalAmt = toNum(totalBalances[rawCurr]);
-                        const freeAmt = toNum(balance.free?.[rawCurr] ?? balance.free?.[cleanCurr]);
+                        const freeAmt = toNum(balance.free?.[rawCurr] ?? balance.free?.[cleanCurr] ?? balance.free?.[`X${cleanCurr}`] ?? balance.free?.[`Z${cleanCurr}`]);
                         const ticker = await exchange.fetchTicker(symbol);
-                        const currentPrice = toNum(ticker?.bid) || toNum(ticker?.last);
+                        const currentPrice = toNum(ticker?.last);
                         if (currentPrice <= 0) continue;
 
                         if (!isMeaningfulHolding(totalAmt, currentPrice) || !isMeaningfulHolding(freeAmt, currentPrice)) {
@@ -759,15 +814,50 @@ async function runBotLoop() {
                         }
 
                         const pnlGrossPct = ((currentPrice - entryPrice) / entryPrice) * 100;
-                        const peakPnlPct = Math.max(toNum(activePositions[symbol]?.peakPnlPct), pnlGrossPct);
+                        const heldSeconds = (Date.now() - entryTime) / 1000;
+
+                        const prevPeak = toNum(activePositions[symbol]?.peakPnlPct);
+                        const peakPnlPct = Math.max(prevPeak, pnlGrossPct);
                         const trailingArmed = Boolean(activePositions[symbol]?.trailingArmed) || peakPnlPct >= TRAILING_ARM_GROSS_PCT;
 
-                        // Le vendite le decide solo watchExits()
                         activePositions[symbol] = {
                             entryPrice, currentPrice, amount: freeAmt, pnlGrossPct,
                             peakPnlPct, trailingArmed,
                             targetGrossTpPct, stopLossGrossPct: FIXED_SL_GROSS_PCT, time: entryTime
                         };
+
+                        let shouldSell = false;
+                        let isStopLoss = false;
+                        let reason = '';
+
+                        const minTrailingGrossExit = EST_FEE_ROUNDTRIP_PCT + TRAILING_MIN_BUFFER_ABOVE_FEE_PCT;
+
+                        if (pnlGrossPct <= FIXED_SL_GROSS_PCT) {
+                            shouldSell = true;
+                            isStopLoss = true;
+                            reason = `STOP LOSS (${FIXED_SL_GROSS_PCT.toFixed(2)}%)`;
+                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && trailingArmed && pnlGrossPct <= (peakPnlPct - TRAILING_STEP_PCT) && pnlGrossPct >= minTrailingGrossExit) {
+                            shouldSell = true;
+                            reason = `TRAILING TP (picco +${peakPnlPct.toFixed(2)}%, uscita +${pnlGrossPct.toFixed(2)}%)`;
+                        } else if (heldSeconds >= MIN_HOLD_SECONDS_FOR_TP && pnlGrossPct >= targetGrossTpPct + 0.40) {
+                            shouldSell = true;
+                            reason = `TP FORTE (+${pnlGrossPct.toFixed(2)}%)`;
+                        }
+
+                        if (shouldSell) {
+                            const sellRes = await sellPosition(symbol, freeAmt, isStopLoss);
+                            if (sellRes) {
+                                console.log(`[SELL OK] ${symbol} (${reason}) PnL ${pnlGrossPct.toFixed(2)}% ID: ${sellRes?.id || 'n/d'}`);
+                                lastLog = `Venduto ${symbol} (${reason}) -> saldo resta in USD`;
+                                delete activePositions[symbol];
+                                setAssetCooldown(cleanCurr, isStopLoss ? POST_STOP_COOLDOWN_MS : POST_SELL_COOLDOWN_MS, reason);
+                                await new Promise(r => setTimeout(r, 1500));
+                                balance = await exchange.fetchBalance();
+                                ({ freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance));
+                            } else {
+                                console.log(`[SELL RETRY] ${symbol}: uscita non eseguita, riprovo al prossimo ciclo`);
+                            }
+                        }
                     } catch (errAsset) {
                         console.log(`Errore posizione ${symbol}:`, errAsset.message);
                     }
@@ -795,9 +885,10 @@ async function runBotLoop() {
                     if (isSymbolBlockedForBuy(symbol) || isAssetInCooldown(symbol)) continue;
                     try {
                         const baseCurr = normalizeAssetCode(symbol.split('/')[0]);
-                        const [ohlcv5m, ohlcv15m] = await Promise.all([
-                            exchange.fetchOHLCV(symbol, '5m', undefined, 35),
-                            exchange.fetchOHLCV(symbol, '15m', undefined, 35)
+                        const [ohlcv5m, ohlcv15m, ohlcv1h] = await Promise.all([
+                            exchange.fetchOHLCV(symbol, '5m', undefined, Math.max(36, FIB_NEAR_CANDLES_5M)),
+                            exchange.fetchOHLCV(symbol, '15m', undefined, 35),
+                            exchange.fetchOHLCV(symbol, '1h', undefined, FIB_2D_CANDLES_1H)
                         ]);
                         if (!ohlcv5m || ohlcv5m.length < 26 || !ohlcv15m || ohlcv15m.length < 15) continue;
 
@@ -809,18 +900,17 @@ async function runBotLoop() {
                             .reduce((s, k) => s + toNum(totalBalances[k]), 0);
                         if (isMeaningfulHolding(heldAmt, curPrice)) continue;
 
-                        const setup = analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, marketContext.regime);
-                        if (setup.valid) candidates.push({ symbol, baseCurr, curPrice, score: setup.score });
+                        const setup = analyzeAltcoinIndicators(ohlcv5m, ohlcv15m, ohlcv1h, marketContext.regime);
+                        if (setup.valid) candidates.push({ symbol, baseCurr, curPrice, score: setup.score, fibReason: setup.fibReason });
                     } catch (e) {}
                 }
 
                 candidates.sort((a, b) => b.score - a.score);
                 for (const cand of candidates.slice(0, MAX_CANDIDATES_PER_CYCLE)) {
-                    if (!botRunning) break;
                     const availableNow = usdBalance - MIN_USD_RESERVE;
                     if (availableNow <= 0) break;
                     const minCost = toNum(exchange.markets[cand.symbol]?.limits?.cost?.min);
-                    if (minCost > 0 && availableNow * BUY_BALANCE_FRACTION < minCost) continue;
+                    if (minCost > 0 && availableNow < minCost) continue;
 
                     const buyBook = await evaluateOrderBook(cand.symbol, 'buy', true);
                     if (!buyBook.ok || (buyBook.bidAskRatio && buyBook.bidAskRatio < MIN_BID_ASK_RATIO)) {
@@ -830,7 +920,7 @@ async function runBotLoop() {
 
                     const targetGrossTpPct = computeRequiredGrossTpPct(buyBook.spreadPct);
                     const limitPrice = Number(exchange.priceToPrecision(cand.symbol, buyBook.bestAsk * (1 + LIMIT_BUY_SLIPPAGE_PCT / 100))) || buyBook.bestAsk;
-                    const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, (availableNow * BUY_BALANCE_FRACTION) / limitPrice));
+                    const formattedAmount = Number(exchange.amountToPrecision(cand.symbol, availableNow / limitPrice));
                     const minAmount = toNum(exchange.markets[cand.symbol]?.limits?.amount?.min);
                     if (!formattedAmount || formattedAmount <= 0 || (minAmount > 0 && formattedAmount < minAmount)) continue;
 
@@ -839,24 +929,18 @@ async function runBotLoop() {
                         if (!orderRes?.id) { blockSymbolForBuy(cand.symbol, 'nessun orderId'); continue; }
 
                         await new Promise(r => setTimeout(r, 2500));
-                        let finalOrder = null;
+                        let finalOrder = orderRes;
                         try { finalOrder = await exchange.fetchOrder(orderRes.id, cand.symbol); } catch (e) {}
 
-                        // Cancella la parte non eseguita, poi rileggi la quantita reale
-                        if (finalOrder?.status !== 'closed') {
+                        const filledAmt = toNum(finalOrder?.filled) > 0 ? toNum(finalOrder.filled) : (finalOrder?.status === 'closed' ? formattedAmount : 0);
+                        if (filledAmt <= 0 && finalOrder?.status === 'open') {
                             try { await exchange.cancelOrder(orderRes.id, cand.symbol); } catch (e) {}
-                            try { finalOrder = await exchange.fetchOrder(orderRes.id, cand.symbol); } catch (e) {}
-                        }
-
-                        const execAmount = toNum(finalOrder?.filled) > 0
-                            ? toNum(finalOrder.filled)
-                            : (finalOrder?.status === 'closed' ? formattedAmount : 0);
-                        if (execAmount <= 0) {
                             balance = await exchange.fetchBalance();
                             ({ freeUsd: usdBalance, usedUsd, totalUsd } = extractUsdBalances(balance));
                             continue;
                         }
 
+                        const execAmount = filledAmt > 0 ? filledAmt : formattedAmount;
                         const execPrice = toNum(finalOrder?.average) > 0 ? toNum(finalOrder.average) : limitPrice;
 
                         activePositions[cand.symbol] = {
@@ -864,8 +948,8 @@ async function runBotLoop() {
                             pnlGrossPct: 0, peakPnlPct: 0, trailingArmed: false,
                             targetGrossTpPct, stopLossGrossPct: FIXED_SL_GROSS_PCT, time: Date.now()
                         };
-                        lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice} (TP +${targetGrossTpPct.toFixed(2)}%)`;
-                        console.log(`[BUY OK] ${cand.symbol} amt=${execAmount} @ ${execPrice} | TP +${targetGrossTpPct.toFixed(2)}%`);
+                        lastLog = `Comprato LIMIT ${cand.symbol} @ ${execPrice} (${cand.fibReason || 'FIB OK'}, TP +${targetGrossTpPct.toFixed(2)}%)`;
+                        console.log(`[BUY OK] ${cand.symbol} amt=${execAmount} @ ${execPrice} | ${cand.fibReason || 'FIB OK'} | TP +${targetGrossTpPct.toFixed(2)}%`);
 
                         await new Promise(r => setTimeout(r, 1500));
                         balance = await exchange.fetchBalance();
@@ -883,6 +967,6 @@ async function runBotLoop() {
 }
 
 app.listen(PORT, () => {
-    console.log(`Server Trailing TP USD (SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
-    setTimeout(() => { runBotLoop(); watchExits(); }, 3000);
+    console.log(`Server Trailing TP USD (Termometro BTC + Doppio Fib + Bid Aggressivo, SL -1.90%, arm +2.25%) in ascolto sulla porta ${PORT}`);
+    setTimeout(() => runBotLoop(), 3000);
 });
